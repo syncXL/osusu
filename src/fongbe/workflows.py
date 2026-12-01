@@ -56,6 +56,13 @@ def quantize_fongbe(*args: Any, **kwargs: Any):
     return _impl(*args, **kwargs)
 
 
+def recalibrate_batch_norm(*args: Any, **kwargs: Any):
+    """Recalibrate Conformer BatchNorm running statistics with dropout/layerdrop in eval mode."""
+    from fongbe.quantization.calibrator import recalibrate_batch_norm as _impl
+
+    return _impl(*args, **kwargs)
+
+
 def run_qat_fongbe(*args: Any, **kwargs: Any):
     """Build a Stage-3 clean TorchAO QAT Trainer + ASRModel."""
     from fongbe.quantization.qat import run_qat_fongbe as _impl

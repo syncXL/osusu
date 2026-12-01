@@ -404,3 +404,119 @@ def test_qat_fake_quant_gradient_flow_unwrap_and_runner(tmp_path):
     assert mock_kwargs["steps_per_epoch"] == 250
     tb_events = list((tmp_path / "qat_exp" / "osusu_qat_test" / "qat_tb_logs").glob("events.out.tfevents.*"))
     assert len(tb_events) == 1
+
+
+def test_recalibrate_batch_norm_updates_stats_and_preserves_eval(tmp_path):
+    from fongbe.quantization import recalibrate_batch_norm
+    import fongbe.workflows as workflows
+
+    class _DummyBNEncoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv1d(4, 4, kernel_size=1)
+            self.bn = nn.BatchNorm1d(4, momentum=0.1)
+            self.drop = nn.Dropout(p=0.5)
+            self.observed_states: list[dict[str, bool]] = []
+
+        def forward(self, input_features: torch.Tensor, attention_mask: torch.Tensor | None = None):
+            self.observed_states.append(
+                {
+                    "bn_training": self.bn.training,
+                    "bn_momentum_is_none": self.bn.momentum is None,
+                    "drop_training": self.drop.training,
+                    "all_frozen": all(not p.requires_grad for p in self.parameters()),
+                }
+            )
+            # input_features shape: (B, T, C) -> transpose to (B, C, T) for BatchNorm1d
+            x = input_features.transpose(1, 2)
+            x = self.bn(x)
+            return self.drop(x)
+
+    class _DummyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.encoder = _DummyBNEncoder()
+
+    model = _DummyModel()
+    # Simulate drifted running stats from small noisy batches
+    with torch.no_grad():
+        model.encoder.bn.running_mean.fill_(50.0)
+        model.encoder.bn.running_var.fill_(99.0)
+        model.encoder.bn.num_batches_tracked.fill_(77)
+
+    # Create deterministic 2-batch calibration features (3 samples total, batch_size=2)
+    sample_feats = [
+        torch.tensor([[1.0, 2.0, 3.0, 4.0], [3.0, 4.0, 5.0, 6.0]], dtype=torch.float32),
+        torch.tensor([[5.0, 6.0, 7.0, 8.0], [7.0, 8.0, 9.0, 10.0]], dtype=torch.float32),
+        torch.tensor([[9.0, 10.0, 11.0, 12.0], [11.0, 12.0, 13.0, 14.0]], dtype=torch.float32),
+    ]
+
+    class _FakeProc:
+        feature_extractor = SimpleNamespace(sampling_rate=16000)
+
+        def __call__(self, arrays, sampling_rate=16000, padding=True, return_tensors="pt"):
+            feats = torch.stack([sample_feats[int(a[0])] for a in arrays], dim=0)
+            mask = torch.ones((len(arrays), feats.shape[1]), dtype=torch.bool)
+            return {"input_features": feats, "attention_mask": mask}
+
+    samples = [
+        {"array": np.array([float(i)], dtype=np.float32), "sampling_rate": 16000}
+        for i in range(3)
+    ]
+
+    recalibrate_batch_norm(model, _FakeProc(), samples, device="cpu", batch_size=2)
+
+    assert len(model.encoder.observed_states) == 2
+    for st in model.encoder.observed_states:
+        assert st["bn_training"] is True
+        assert st["bn_momentum_is_none"] is True
+        assert st["drop_training"] is False
+        assert st["all_frozen"] is True
+
+    assert model.training is False
+    assert model.encoder.bn.training is False
+    assert model.encoder.drop.training is False
+    assert model.encoder.bn.momentum == pytest.approx(0.1)
+    assert int(model.encoder.bn.num_batches_tracked.item()) == 2
+
+    # Batch 1 stats (samples 0 & 1: 4 frames per channel) & Batch 2 stats (sample 2: 2 frames per channel)
+    # PyTorch CMA BatchNorm averages batch means across batches equally: 0.5 * mean(b1) + 0.5 * mean(b2)
+    b1 = torch.cat(sample_feats[:2], dim=0)
+    b2 = sample_feats[2]
+    expected_mean = 0.5 * b1.mean(dim=0) + 0.5 * b2.mean(dim=0)
+    expected_var = 0.5 * b1.var(dim=0, unbiased=True) + 0.5 * b2.var(dim=0, unbiased=True)
+    assert torch.allclose(model.encoder.bn.running_mean, expected_mean, atol=1e-4)
+    assert torch.allclose(model.encoder.bn.running_var, expected_var, atol=1e-4)
+
+    # Verify quantize_fongbe triggers recalibrate_batch_norm BEFORE quantization when recalibrate_bn=True
+    hf_ref, _, _ = _make_tiny_parakeet_v512()
+    src_dir = tmp_path / "fp_bn_src"
+    proc_ref, _ = build_parakeet_processor_from_spm(SPM_V512_MODEL)
+    hf_ref.save_pretrained(src_dir)
+    proc_ref.save_pretrained(src_dir)
+    fake_samples = [{"array": np.zeros(3200, dtype=np.float32), "sampling_rate": 16000, "text": "un"}]
+
+    call_order: list[str] = []
+    with (
+        patch("fongbe.quantization.quantize_fongbe.iter_hf_audio_samples", return_value=fake_samples),
+        patch("fongbe.quantization.quantize_fongbe.recalibrate_batch_norm", side_effect=lambda *a, **k: call_order.append("bn")) as mock_bn,
+        patch("fongbe.quantization.quantize_fongbe.quantize_parakeet_torchao", side_effect=lambda *a, **k: (call_order.append("quant"), (k.get("model", a[0] if a else None), tmp_path / "q_bn", 0.1))[1]),
+    ):
+        _, _, rep = quantize_fongbe(
+            model_path=src_dir,
+            output_dir=tmp_path / "q_bn",
+            backend="torchao_int8",
+            eval_samples=0,
+            repo_id=None,
+            push_metrics_json=False,
+            local_files_only=True,
+            recalibrate_bn=True,
+            bn_calib_samples=4,
+        )
+    mock_bn.assert_called_once()
+    assert call_order == ["bn", "quant"]
+    assert rep["recalibrate_bn"] is True
+    assert rep["bn_calib_samples"] == 4
+
+    # Verify workflows exposes recalibrate_batch_norm cleanly
+    assert workflows.recalibrate_batch_norm is not None

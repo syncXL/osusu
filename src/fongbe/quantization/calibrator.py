@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import inspect
 import io
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import librosa
 import numpy as np
@@ -242,3 +243,90 @@ def collect_activation_stats(
             model.train()
 
     return stats
+
+
+def _encoder_input_dtype(encoder: nn.Module) -> torch.dtype:
+    for param in encoder.parameters():
+        if param.is_floating_point():
+            return param.dtype
+    return torch.float32
+
+
+@torch.no_grad()
+def recalibrate_batch_norm(
+    model: nn.Module,
+    processor: Any,
+    samples: Sequence[dict[str, Any] | np.ndarray],
+    *,
+    device: str | torch.device = "cuda",
+    batch_size: int = 8,
+) -> nn.Module:
+    """Recalibrate ``_BatchNorm`` running statistics via forward-only encoder passes.
+
+    Freezes all parameters and keeps the model (including dropout and layerdrop) in
+    ``eval()`` mode, while resetting ``_BatchNorm`` stats, setting ``momentum=None``
+    for an exact cumulative moving average, and temporarily setting ``mod.train()``
+    only on BatchNorm layers before restoring original momentums and ``model.eval()``.
+    """
+    for param in model.parameters():
+        param.requires_grad_(False)
+    model.eval()
+
+    if str(device).startswith("cuda") and not torch.cuda.is_available():
+        resolved_device = torch.device("cpu")
+    else:
+        resolved_device = torch.device(device)
+    model.to(resolved_device)
+
+    bn_modules = [
+        mod for mod in model.modules() if isinstance(mod, nn.modules.batchnorm._BatchNorm)
+    ]
+    orig_momentums = {mod: mod.momentum for mod in bn_modules}
+    for mod in bn_modules:
+        mod.reset_running_stats()
+        mod.momentum = None
+        mod.train()
+
+    encoder = getattr(model, "encoder", model)
+    enc_dtype = _encoder_input_dtype(encoder)
+    enc_params = inspect.signature(encoder.forward).parameters
+    accepts_attention_mask = "attention_mask" in enc_params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in enc_params.values()
+    )
+    default_sr = int(getattr(getattr(processor, "feature_extractor", None), "sampling_rate", 16000))
+
+    try:
+        step = max(1, int(batch_size))
+        for start in range(0, len(samples), step):
+            chunk = samples[start : start + step]
+            arrays: list[np.ndarray] = []
+            chunk_sr = default_sr
+            for item in chunk:
+                if isinstance(item, dict):
+                    arr = item.get("array")
+                    if arr is None and isinstance(item.get("audio"), dict):
+                        arr = item["audio"].get("array")
+                    chunk_sr = int(item.get("sampling_rate", default_sr))
+                    arrays.append(np.asarray(arr, dtype=np.float32))
+                else:
+                    arrays.append(np.asarray(item, dtype=np.float32))
+
+            if not arrays:
+                continue
+
+            inputs = processor(arrays, sampling_rate=chunk_sr, padding=True, return_tensors="pt")
+            input_features = inputs["input_features"].to(device=resolved_device, dtype=enc_dtype)
+            attention_mask = inputs.get("attention_mask")
+            if attention_mask is not None:
+                attention_mask = attention_mask.to(device=resolved_device)
+
+            if accepts_attention_mask and attention_mask is not None:
+                encoder(input_features=input_features, attention_mask=attention_mask)
+            else:
+                encoder(input_features=input_features)
+    finally:
+        for mod, orig_momentum in orig_momentums.items():
+            mod.momentum = orig_momentum
+        model.eval()
+
+    return model

@@ -6,7 +6,11 @@ from fongbe.quantization.algorithms import (
     compute_layer_diagnostics,
     compute_weight_qparams,
 )
-from fongbe.quantization.calibrator import LayerActivationStats, collect_activation_stats
+from fongbe.quantization.calibrator import (
+    LayerActivationStats,
+    collect_activation_stats,
+    recalibrate_batch_norm,
+)
 from fongbe.quantization.converter import (
     build_parakeet_processor_from_spm,
     build_parakeet_tdt_config_from_nemo,
@@ -63,6 +67,7 @@ __all__ = [
     "prepare_nemo_encoder_for_qat",
     "quantize_fongbe",
     "quantize_parakeet_torchao",
+    "recalibrate_batch_norm",
     "run_qat_fongbe",
     "save_quantized_hf_model",
     "unwrap_qat_encoder_weights",

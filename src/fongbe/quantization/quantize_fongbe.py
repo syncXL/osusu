@@ -10,7 +10,7 @@ from torch import nn
 
 from fongbe.evaluation.metrics import log_metrics_to_tensorboard, update_hf_metrics_json
 from fongbe.quantization.algorithms import LayerQuantDiagnostics, apply_quantization_algorithm
-from fongbe.quantization.calibrator import iter_hf_audio_samples
+from fongbe.quantization.calibrator import iter_hf_audio_samples, recalibrate_batch_norm
 from fongbe.quantization.converter import load_parakeet_model_and_processor
 from fongbe.quantization.evaluate import (
     build_evaluation_report,
@@ -77,6 +77,9 @@ def quantize_fongbe(
     calib_split: str = "validation",
     ignore_modules: str | Iterable[str] | None = DEFAULT_IGNORE_MODULES,
     report_tsv: str | Path | None = None,
+    recalibrate_bn: bool = False,
+    bn_calib_samples: int = 256,
+    bn_split: str = "train",
     **kwargs: Any,
 ) -> tuple[nn.Module, Any, dict[str, Any]]:
     """Quantize a Fongbe Parakeet model (`.nemo`, `.ckpt`, or HF) and log Zindi/frugality metrics.
@@ -113,9 +116,27 @@ def quantize_fongbe(
         local_files_only=local_files_only,
     )
     model.to(resolved_device)
+    sr = int(getattr(processor.feature_extractor, "sampling_rate", 16000))
+
+    if recalibrate_bn and bn_calib_samples > 0:
+        bn_samples = iter_hf_audio_samples(
+            dataset_id=dataset_id,
+            dataset_config=dataset_config,
+            split=bn_split,
+            max_samples=int(bn_calib_samples),
+            target_sr=sr,
+            target_key=eval_target_key,
+        )
+        recalibrate_batch_norm(
+            model,
+            processor,
+            bn_samples,
+            device=resolved_device,
+            batch_size=max(batch_size, 8),
+        )
+
     size_mb_fp32 = state_dict_size_mb(model)
 
-    sr = int(getattr(processor.feature_extractor, "sampling_rate", 16000))
     eval_data: list[dict[str, Any]] = []
     fp32_metrics = {
         "wer": 0.0,
@@ -251,6 +272,8 @@ def quantize_fongbe(
     report_dict["output_dir"] = str(out_path)
     report_dict["report_tsv"] = str(report_path)
     report_dict["layers_tsv"] = str(layers_path)
+    report_dict["recalibrate_bn"] = bool(recalibrate_bn)
+    report_dict["bn_calib_samples"] = int(bn_calib_samples) if recalibrate_bn else 0
 
     tb_dir = Path(tb_log_dir) if tb_log_dir else (out_path / "tb_logs")
     logged_tb_dir = log_metrics_to_tensorboard(
