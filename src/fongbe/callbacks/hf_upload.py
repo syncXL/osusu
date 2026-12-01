@@ -1,5 +1,6 @@
 import gc
 import logging
+import time
 from pathlib import Path
 from huggingface_hub import HfApi
 from lightning.pytorch.callbacks import Callback
@@ -30,6 +31,7 @@ class HFHubUploadCallback(Callback):
         if not trainer.is_global_zero or not self.exp_dir.exists():
             return
         gc.collect()
+        t0 = time.perf_counter()
         try:
             self.api.upload_folder(
                 folder_path=str(self.exp_dir),
@@ -39,8 +41,16 @@ class HFHubUploadCallback(Callback):
                 ignore_patterns=["*.tmp", "*-unfinished*"],
                 delete_patterns=["checkpoints/*.ckpt"],
             )
+            elapsed = time.perf_counter() - t0
+            msg = (
+                f"HF Hub upload completed for {self.exp_dir} -> "
+                f"{self.repo_id}/{self.path_in_repo or ''} in {elapsed:.1f}s"
+            )
+            logger.info(msg)
+            print(msg, flush=True)
         except Exception as exc:
-            logger.warning("HF Hub upload failed for %s: %s", self.exp_dir, exc)
+            elapsed = time.perf_counter() - t0
+            logger.warning("HF Hub upload failed for %s after %.1fs: %s", self.exp_dir, elapsed, exc)
 
     def on_validation_end(self, trainer, pl_module):
         if not self.upload_on_val or getattr(trainer, "sanity_checking", False):

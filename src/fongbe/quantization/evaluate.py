@@ -10,6 +10,8 @@ import torch
 from compressed_tensors.compressors import ModelCompressor
 from torch import nn
 
+from fongbe.dataprep.text import score_zindi
+from fongbe.evaluation.metrics import compute_all_metrics
 from fongbe.quantization.algorithms import LayerQuantDiagnostics
 from fongbe.quantization.schemes import QuantizationSpec
 
@@ -67,6 +69,29 @@ def compute_wer_and_cer(pairs: Sequence[tuple[str, str]]) -> tuple[float, float]
     return float(wer), float(cer)
 
 
+def compute_zindi_eval_metrics(pairs: Sequence[tuple[str, str]]) -> dict[str, float]:
+    """Compute WER, CER, and official Zindi tonal metrics (`zindi_w_wer`, `TSER`, `TER_conditional`)."""
+    if not pairs:
+        return {
+            "wer": 0.0,
+            "cer": 0.0,
+            "zindi_w_wer": 0.0,
+            "TSER": 0.0,
+            "TER_conditional": 0.0,
+        }
+    refs = [r for r, _ in pairs]
+    preds = [p for _, p in pairs]
+    metrics = compute_all_metrics(refs, preds)
+    zindi = score_zindi(list(pairs))
+    return {
+        "wer": float(metrics["wer"]),
+        "cer": float(metrics["cer"]),
+        "zindi_w_wer": float(metrics["zindi_w_wer"]),
+        "TSER": float(zindi["TSER"]),
+        "TER_conditional": float(zindi["TER_conditional"]),
+    }
+
+
 @dataclass
 class EvaluationReport:
     algorithm: str
@@ -89,6 +114,16 @@ class EvaluationReport:
     compression_ratio: float
     wer_threshold: float
     needs_qat: bool
+    zindi_score_fp32: float = 0.0
+    zindi_score_quant: float = 0.0
+    zindi_score_delta: float = 0.0
+    tser_fp32: float = 0.0
+    tser_quant: float = 0.0
+    ter_conditional_fp32: float = 0.0
+    ter_conditional_quant: float = 0.0
+    zindi_threshold: float | None = None
+    size_mb_decimal: float = 0.0
+    frugality_size_ok: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -107,12 +142,59 @@ class EvaluationReport:
             "cer_fp32": f"{self.cer_fp32:.6f}",
             "cer_quant": f"{self.cer_quant:.6f}",
             "cer_delta": f"{self.cer_delta:.6f}",
+            "zindi_score_fp32": f"{self.zindi_score_fp32:.6f}",
+            "zindi_score_quant": f"{self.zindi_score_quant:.6f}",
+            "zindi_score_delta": f"{self.zindi_score_delta:.6f}",
+            "tser_fp32": f"{self.tser_fp32:.6f}",
+            "tser_quant": f"{self.tser_quant:.6f}",
+            "ter_conditional_fp32": f"{self.ter_conditional_fp32:.6f}",
+            "ter_conditional_quant": f"{self.ter_conditional_quant:.6f}",
             "size_mb_fp32": f"{self.size_mb_fp32:.2f}",
             "size_mb_quant": f"{self.size_mb_quant:.2f}",
+            "size_mb_decimal": f"{self.size_mb_decimal:.2f}",
+            "frugality_size_ok": self.frugality_size_ok,
             "compression_ratio": f"{self.compression_ratio:.2f}",
             "wer_threshold": f"{self.wer_threshold:.6f}",
+            "zindi_threshold": f"{self.zindi_threshold:.6f}" if self.zindi_threshold is not None else "",
             "needs_qat": self.needs_qat,
         }
+
+    def to_numeric_dict(self) -> dict[str, Any]:
+        """Return typed numeric/string metrics suitable for JSON and TensorBoard logging."""
+        out: dict[str, Any] = {
+            "algorithm": self.algorithm,
+            "scheme": self.scheme,
+            "bits": self.bits,
+            "granularity": self.granularity,
+            "block_size": self.block_size,
+            "static_ptq": self.static_ptq,
+            "calib_method": self.calib_method,
+            "calib_samples": self.calib_samples,
+            "eval_samples": self.eval_samples,
+            "wer_fp32": self.wer_fp32,
+            "wer_quant": self.wer_quant,
+            "wer_delta": self.wer_delta,
+            "cer_fp32": self.cer_fp32,
+            "cer_quant": self.cer_quant,
+            "cer_delta": self.cer_delta,
+            "zindi_score_fp32": self.zindi_score_fp32,
+            "zindi_score_quant": self.zindi_score_quant,
+            "zindi_score_delta": self.zindi_score_delta,
+            "tser_fp32": self.tser_fp32,
+            "tser_quant": self.tser_quant,
+            "ter_conditional_fp32": self.ter_conditional_fp32,
+            "ter_conditional_quant": self.ter_conditional_quant,
+            "size_mb_fp32": self.size_mb_fp32,
+            "size_mb_quant": self.size_mb_quant,
+            "size_mb_decimal": self.size_mb_decimal,
+            "frugality_size_ok": self.frugality_size_ok,
+            "compression_ratio": self.compression_ratio,
+            "wer_threshold": self.wer_threshold,
+            "needs_qat": self.needs_qat,
+        }
+        if self.zindi_threshold is not None:
+            out["zindi_threshold"] = self.zindi_threshold
+        return out
 
 
 def build_evaluation_report(
@@ -125,12 +207,31 @@ def build_evaluation_report(
     size_mb_fp32: float,
     size_mb_quant: float,
     wer_threshold: float = 0.01,
+    *,
+    zindi_score_fp32: float | None = None,
+    zindi_score_quant: float | None = None,
+    tser_fp32: float = 0.0,
+    tser_quant: float = 0.0,
+    ter_conditional_fp32: float = 0.0,
+    ter_conditional_quant: float = 0.0,
+    zindi_threshold: float | None = None,
+    size_mb_decimal: float | None = None,
 ) -> EvaluationReport:
-    """Create an EvaluationReport and compute deltas, compression ratio, and QAT gate."""
+    """Create an EvaluationReport and compute deltas, decimal MB compliance, compression ratio, and QAT gate."""
     wer_delta = float(wer_quant - wer_fp32)
     cer_delta = float(cer_quant - cer_fp32)
-    compression_ratio = float(size_mb_fp32 / max(size_mb_quant, 1e-9))
-    needs_qat = bool(wer_delta > float(wer_threshold))
+    z_fp32 = float(zindi_score_fp32 or 0.0)
+    z_quant = float(zindi_score_quant or 0.0)
+    z_delta = float(z_quant - z_fp32) if (zindi_score_fp32 is not None and zindi_score_quant is not None) else 0.0
+
+    effective_size_decimal = float(size_mb_decimal if size_mb_decimal is not None else size_mb_quant)
+    compression_ratio = float(size_mb_fp32 / max(effective_size_decimal, 1e-9))
+
+    if zindi_threshold is not None and zindi_score_fp32 is not None and zindi_score_quant is not None:
+        needs_qat = bool(z_delta > float(zindi_threshold))
+    else:
+        needs_qat = bool(wer_delta > float(wer_threshold))
+
     return EvaluationReport(
         algorithm=spec.algorithm,
         scheme=spec.scheme,
@@ -152,6 +253,16 @@ def build_evaluation_report(
         compression_ratio=compression_ratio,
         wer_threshold=float(wer_threshold),
         needs_qat=needs_qat,
+        zindi_score_fp32=z_fp32,
+        zindi_score_quant=z_quant,
+        zindi_score_delta=z_delta,
+        tser_fp32=float(tser_fp32),
+        tser_quant=float(tser_quant),
+        ter_conditional_fp32=float(ter_conditional_fp32),
+        ter_conditional_quant=float(ter_conditional_quant),
+        zindi_threshold=float(zindi_threshold) if zindi_threshold is not None else None,
+        size_mb_decimal=effective_size_decimal,
+        frugality_size_ok=bool(effective_size_decimal <= 1000.0),
     )
 
 
@@ -234,11 +345,16 @@ def print_qat_decision_banner(
     layers_path: Path,
 ) -> None:
     """Print a concise terminal summary and QAT recommendation banner."""
+    if report.zindi_threshold is not None:
+        gate_desc = f"zindi_score_delta={report.zindi_score_delta:+.4f}, threshold={report.zindi_threshold:.4f}"
+    else:
+        gate_desc = f"wer_delta={report.wer_delta:+.4f}, threshold={report.wer_threshold:.4f}"
     verdict = (
-        f"QAT RECOMMENDED (wer_delta={report.wer_delta:+.4f} > threshold={report.wer_threshold:.4f})"
+        f"QAT RECOMMENDED ({gate_desc})"
         if report.needs_qat
-        else f"PTQ PASSED — QAT NOT NEEDED (wer_delta={report.wer_delta:+.4f} <= threshold={report.wer_threshold:.4f})"
+        else f"PTQ PASSED — QAT NOT NEEDED ({gate_desc})"
     )
+    frugality_status = "PASS <= 1000.00 MB" if report.frugality_size_ok else "FAIL > 1000.00 MB"
     sep = "=" * 72
     print(f"\n{sep}")
     print(f"Fongbe Parakeet Quantization Summary ({report.algorithm.upper()}, {report.bits}-bit {report.scheme}, {report.granularity})")
@@ -246,7 +362,14 @@ def print_qat_decision_banner(
     print(f"Eval Samples      : {report.eval_samples}")
     print(f"WER (FP32 / Quant): {report.wer_fp32:.4f} / {report.wer_quant:.4f} (delta {report.wer_delta:+.4f})")
     print(f"CER (FP32 / Quant): {report.cer_fp32:.4f} / {report.cer_quant:.4f} (delta {report.cer_delta:+.4f})")
-    print(f"Size (FP32 / Q)   : {report.size_mb_fp32:.2f} MB / {report.size_mb_quant:.2f} MB ({report.compression_ratio:.2f}x)")
+    print(
+        f"Zindi W-WER       : {report.zindi_score_fp32:.4f} / {report.zindi_score_quant:.4f} "
+        f"(delta {report.zindi_score_delta:+.4f}, TSER_Q={report.tser_quant:.4f})"
+    )
+    print(
+        f"Size (FP32 / Dec) : {report.size_mb_fp32:.2f} MB / {report.size_mb_decimal:.2f} MB "
+        f"({report.compression_ratio:.2f}x, {frugality_status})"
+    )
     print(f"Decision          : {verdict}")
     print(f"Report TSV        : {report_path}")
     print(f"Layer Diag TSV    : {layers_path}")

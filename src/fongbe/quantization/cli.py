@@ -13,11 +13,13 @@ from fongbe.quantization.converter import load_parakeet_model_and_processor
 from fongbe.quantization.evaluate import (
     build_evaluation_report,
     compute_wer_and_cer,
+    compute_zindi_eval_metrics,
     print_qat_decision_banner,
     transcribe_samples,
     write_tsv_reports,
 )
 from fongbe.quantization.exporter import save_quantized_hf_model, state_dict_size_mb
+from fongbe.quantization.quantize_fongbe import quantize_fongbe
 from fongbe.quantization.schemes import DEFAULT_IGNORE_MODULES, validate_quant_args
 
 
@@ -57,11 +59,19 @@ def quantize(
     device: str | None = None,
     push_to_hub: bool = False,
     hub_repo_id: str | None = None,
+    backend: str = "compressed_tensors",
+    mode: str = "int8_dynamic",
+    model_name: str | None = None,
+    zindi_threshold: float | None = None,
+    tb_log_dir: str | None = None,
+    push_metrics_json: bool = False,
+    repo_id: str | None = None,
+    path_in_repo: str | None = None,
 ) -> dict:
-    """Quantize a Hugging Face ParakeetForTDT model or local `.nemo` checkpoint and evaluate PTQ impact.
+    """Quantize a Hugging Face ParakeetForTDT model or local `.nemo`/`.ckpt` checkpoint and evaluate PTQ impact.
 
     Args:
-        model_path: Local `.nemo` checkpoint path, HF directory, or HF Hub repo ID.
+        model_path: Local `.nemo`/`.ckpt` checkpoint path, HF directory, or HF Hub repo ID.
         output_dir: Output directory for quantized HF model (`model.safetensors` + `config.json`).
         scheme: Quantization symmetry (`symmetric` or `affine`).
         bits: Weight bit-width (`8`, `4`, or `3`).
@@ -85,7 +95,44 @@ def quantize(
         device: Torch device (`cuda` or `cpu`; auto-detected if omitted).
         push_to_hub: Upload saved HF quantized directory to Hugging Face Hub.
         hub_repo_id: Target Hugging Face Hub repo ID when `push_to_hub=True`.
+        backend: Quantization backend (`compressed_tensors` or `torchao_int8`).
+        mode: TorchAO INT8 mode (`int8_dynamic` or `int8_weight_only`).
+        model_name: Key under root `metrics.json` and TensorBoard tag prefix.
+        zindi_threshold: Zindi weighted-WER delta threshold gating `needs_qat`.
+        tb_log_dir: Optional TensorBoard directory override.
+        push_metrics_json: Merge and push root `metrics.json` to Hugging Face Hub.
+        repo_id: Hugging Face Hub repo ID for metrics/TensorBoard uploads.
+        path_in_repo: Optional subdirectory inside HF Hub repo when uploading model artifacts.
     """
+    if backend.strip().lower() == "torchao_int8":
+        _, _, report_dict = quantize_fongbe(
+            model_path=model_path,
+            output_dir=output_dir,
+            backend="torchao_int8",
+            mode=mode,
+            model_name=model_name,
+            eval_samples=eval_samples,
+            zindi_threshold=0.008 if zindi_threshold is None else zindi_threshold,
+            tb_log_dir=tb_log_dir,
+            repo_id=repo_id or hub_repo_id,
+            push_metrics_json=push_metrics_json,
+            push_model_to_hub=push_to_hub,
+            path_in_repo=path_in_repo,
+            dataset_id=dataset_id,
+            dataset_config=dataset_config,
+            eval_target_key=eval_target_key,
+            batch_size=batch_size,
+            device=device,
+            wer_threshold=wer_threshold,
+            report_tsv=report_tsv,
+        )
+        return {
+            "output_dir": report_dict["output_dir"],
+            "report_tsv": report_dict["report_tsv"],
+            "layers_tsv": report_dict["layers_tsv"],
+            "report": report_dict,
+        }
+
     spec = validate_quant_args(
         scheme=scheme,
         bits=bits,
@@ -112,6 +159,7 @@ def quantize(
     eval_data: list[dict] = []
     wer_fp32 = 0.0
     cer_fp32 = 0.0
+    fp32_zindi = {"zindi_w_wer": 0.0, "TSER": 0.0, "TER_conditional": 0.0}
     if eval_samples > 0:
         eval_data = iter_hf_audio_samples(
             dataset_id=dataset_id,
@@ -124,6 +172,7 @@ def quantize(
         fp32_preds = transcribe_samples(model, processor, eval_data, device=resolved_device, batch_size=batch_size)
         fp32_pairs = [(s["text"], p) for s, p in zip(eval_data, fp32_preds)]
         wer_fp32, cer_fp32 = compute_wer_and_cer(fp32_pairs)
+        fp32_zindi = compute_zindi_eval_metrics(fp32_pairs)
 
     calib_batches = None
     if spec.requires_calibration:
@@ -154,13 +203,17 @@ def quantize(
         push_to_hub=push_to_hub,
         hub_repo_id=hub_repo_id,
     )
+    total_bytes = sum(f.stat().st_size for f in Path(out_path).rglob("*") if f.is_file())
+    size_mb_decimal = float(total_bytes / 1e6)
 
     wer_quant = 0.0
     cer_quant = 0.0
+    quant_zindi = {"zindi_w_wer": 0.0, "TSER": 0.0, "TER_conditional": 0.0}
     if eval_samples > 0 and eval_data:
         quant_preds = transcribe_samples(model, processor, eval_data, device=resolved_device, batch_size=batch_size)
         quant_pairs = [(s["text"], p) for s, p in zip(eval_data, quant_preds)]
         wer_quant, cer_quant = compute_wer_and_cer(quant_pairs)
+        quant_zindi = compute_zindi_eval_metrics(quant_pairs)
 
     report = build_evaluation_report(
         spec=spec,
@@ -172,6 +225,14 @@ def quantize(
         size_mb_fp32=size_mb_fp32,
         size_mb_quant=size_mb_quant,
         wer_threshold=wer_threshold,
+        zindi_score_fp32=fp32_zindi["zindi_w_wer"],
+        zindi_score_quant=quant_zindi["zindi_w_wer"],
+        tser_fp32=fp32_zindi["TSER"],
+        tser_quant=quant_zindi["TSER"],
+        ter_conditional_fp32=fp32_zindi["TER_conditional"],
+        ter_conditional_quant=quant_zindi["TER_conditional"],
+        zindi_threshold=zindi_threshold,
+        size_mb_decimal=size_mb_decimal,
     )
 
     tsv_target = Path(report_tsv) if report_tsv else (out_path / "quantization_report.tsv")

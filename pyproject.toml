@@ -12,10 +12,16 @@ dependencies = [
     "fire>=0.7.1",
     "matplotlib>=3.11.2",
     "nemo-toolkit[all]",
+    "onnxruntime>=1.16.1",
+    "silero-vad>=6.2.3",
     "text-unidecode>=1.3",
+    "torchao>=0.15.0",
     "torchcodec>=0.17.0",
     "wget>=3.2",
 ]
+
+[project.optional-dependencies]
+kenlm = ["kenlm"]
 
 [project.scripts]
 fongbe = "fongbe:main"

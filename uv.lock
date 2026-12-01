@@ -1045,6 +1045,7 @@ dependencies = [
     { name = "matplotlib" },
     { name = "nemo-toolkit", extra = ["all"] },
     { name = "text-unidecode" },
+    { name = "torchao" },
     { name = "torchcodec" },
     { name = "wget" },
 ]
@@ -1062,6 +1063,7 @@ requires-dist = [
     { name = "matplotlib", specifier = ">=3.11.2" },
     { name = "nemo-toolkit", extras = ["all"], git = "https://github.com/NVIDIA-NeMo/Speech.git?rev=main" },
     { name = "text-unidecode", specifier = ">=1.3" },
+    { name = "torchao", specifier = ">=0.15.0" },
     { name = "torchcodec", specifier = ">=0.17.0" },
     { name = "wget", specifier = ">=3.2" },
 ]

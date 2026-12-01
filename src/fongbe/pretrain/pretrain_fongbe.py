@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import datetime
+
 import torch
 from lightning.pytorch import Trainer
 from lightning.pytorch.strategies import DDPStrategy
@@ -8,9 +10,14 @@ from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
 from fongbe import callbacks as f_call
-from fongbe.recipes.pretrain_fongbe import DEFAULT_DATASET_ID, build_pretrain_streams
-from fongbe.ssl import EncoderFreezeWarmupCallback, FongbeNESTModel, SSLAudioDataset, setup_ssl_model
-from fongbe.train import enable_gradient_checkpointing
+from fongbe.finetune.train_fongbe import enable_gradient_checkpointing
+from fongbe.pretrain.nest_ssl import (
+    EncoderFreezeWarmupCallback,
+    FongbeNESTModel,
+    SSLAudioDataset,
+    setup_ssl_model,
+)
+from fongbe.pretrain.recipe import DEFAULT_DATASET_ID, build_pretrain_streams
 
 
 def pretrain_fongbe(
@@ -41,15 +48,11 @@ def pretrain_fongbe(
     limit_val_batches: int = 200,
     seed: int = 42,
     upload_every_n_epochs: int = 1,
+    upload_on_val: bool = True,
+    upload_every_n_val_checks: int = 1,
     smoke_test: bool = False,
 ) -> tuple[Trainer, FongbeNESTModel]:
-    """Configure and prepare a NEST masked-prediction SSL run on ``nolimitsxl/osusu``.
-
-    Follows the same ergonomics and Kaggle 2x T4 memory/disk invariants as ``train_fongbe``:
-    ``num_workers=0``, ``pin_memory=False``, ``16-mixed`` precision, infinite stream
-    cycling during training, ``CheckpointImpl.NO_REENTRANT`` activation checkpointing,
-    and ``HFHubUploadCallback`` appended *after* ``exp_manager``.
-    """
+    """Configure and prepare a NEST masked-prediction SSL run on ``nolimitsxl/osusu``."""
     has_cuda = torch.cuda.is_available()
     num_devices = max(1, torch.cuda.device_count()) if has_cuda else 1
 
@@ -76,6 +79,7 @@ def pretrain_fongbe(
         DDPStrategy(
             gradient_as_bucket_view=True,
             find_unused_parameters=freeze_encoder_steps > 0,
+            timeout=datetime.timedelta(minutes=20),
         )
         if num_devices > 1
         else "auto"
@@ -139,6 +143,8 @@ def pretrain_fongbe(
             exp_dir=exp_dir,
             path_in_repo=path_in_repo,
             upload_every_n_epochs=upload_every_n_epochs,
+            upload_on_val=upload_on_val,
+            upload_every_n_val_checks=upload_every_n_val_checks,
         )
     )
 

@@ -588,7 +588,7 @@ def test_t4_headroom_fused_batch_size_55s_clip_and_ddp_timeout(tmp_path):
     durs = [[x["a_sig_length"].item() / SAMPLE_RATE for x in b] for b in batches]
     assert durs == [[10.0], [55.0]]
 
-    # 3. train_fongbe configures DDPStrategy timeout=5min and passes upload_on_val to callback
+    # 3. train_fongbe configures DDPStrategy timeout=20min and passes upload_on_val to callback
     fake_trainer = MagicMock(callbacks=[])
     fake_model = MagicMock()
     fake_model.encoder.layers = []
@@ -606,12 +606,12 @@ def test_t4_headroom_fused_batch_size_55s_clip_and_ddp_timeout(tmp_path):
             upload_on_val=True,
         )
 
-    assert mock_inst.call_args.kwargs["timeout"] == datetime.timedelta(minutes=5)
+    assert mock_inst.call_args.kwargs["timeout"] == datetime.timedelta(minutes=20)
     upload_cb = fake_trainer.callbacks[-1]
     assert upload_cb.upload_on_val is True
 
 
-def test_hf_upload_callback_on_validation_end(tmp_path):
+def test_hf_upload_callback_on_validation_end(tmp_path, capsys):
     from fongbe.callbacks.hf_upload import HFHubUploadCallback
 
     exp_dir = tmp_path / "exp"
@@ -633,7 +633,7 @@ def test_hf_upload_callback_on_validation_end(tmp_path):
     cb.on_validation_end(SimpleNamespace(is_global_zero=False, sanity_checking=False), None)
     cb.api.upload_folder.assert_not_called()
 
-    # Uploads on rank 0 after real validation
+    # Uploads on rank 0 after real validation and logs elapsed duration
     cb.on_validation_end(SimpleNamespace(is_global_zero=True, sanity_checking=False), None)
     cb.api.upload_folder.assert_called_once_with(
         folder_path=str(exp_dir),
@@ -643,6 +643,8 @@ def test_hf_upload_callback_on_validation_end(tmp_path):
         ignore_patterns=["*.tmp", "*-unfinished*"],
         delete_patterns=["checkpoints/*.ckpt"],
     )
+    out = capsys.readouterr().out
+    assert "HF Hub upload completed" in out and "s\n" in out
 
     # Disabled upload_on_val does not upload on validation end
     cb_off = HFHubUploadCallback(

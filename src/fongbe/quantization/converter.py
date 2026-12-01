@@ -4,8 +4,9 @@ import os
 import tarfile
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
+import numpy as np
 import sentencepiece as spm
 import torch
 import yaml
@@ -122,12 +123,24 @@ def build_parakeet_tdt_config_from_nemo(
     )
 
 
+def _strip_wrapper_prefixes(key: str) -> str:
+    """Strip DDP, Lightning `model.`, and activation-checkpointing prefixes from state_dict keys."""
+    clean = key.replace("_checkpoint_wrapped_module.", "")
+    if clean.startswith("module."):
+        clean = clean[len("module.") :]
+    if clean.startswith("model."):
+        clean = clean[len("model.") :]
+    return clean
+
+
 def convert_nemo_state_dict_to_hf(nemo_state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Map NeMo EncDecRNNTBPEModel (FastConformer-TDT) state_dict keys to HF ParakeetForTDT keys."""
+    """Map NeMo EncDecRNNTBPEModel / Lightning `.ckpt` state_dict keys to HF ParakeetForTDT keys."""
     hf_sd: dict[str, torch.Tensor] = {}
 
+    normalized_sd = {_strip_wrapper_prefixes(k): v for k, v in nemo_state_dict.items()}
+
     joint_net_indices: list[int] = []
-    for k in nemo_state_dict:
+    for k in normalized_sd:
         if k.startswith("joint.joint_net.") and k.endswith(".weight"):
             parts = k.split(".")
             if len(parts) == 4 and parts[2].isdigit():
@@ -146,7 +159,7 @@ def convert_nemo_state_dict_to_hf(nemo_state_dict: dict[str, torch.Tensor]) -> d
         (".conv.batch_norm.", ".conv.norm."),
     )
 
-    for key, tensor in nemo_state_dict.items():
+    for key, tensor in normalized_sd.items():
         if key.startswith("preprocessor.") or key.startswith("spec_augmentation."):
             continue
         if key.startswith("encoder.pre_encode.conv."):
@@ -178,6 +191,84 @@ def convert_nemo_state_dict_to_hf(nemo_state_dict: dict[str, torch.Tensor]) -> d
             hf_sd[f"joint.head.{suffix}"] = tensor
 
     return hf_sd
+
+
+def _instantiate_and_load_hf_model(
+    nemo_sd: dict[str, torch.Tensor],
+    nemo_cfg: dict[str, Any],
+    spm_path: str | Path,
+    dtype: torch.dtype,
+    source_label: str,
+) -> tuple[ParakeetForTDT, ParakeetProcessor]:
+    """Instantiate ParakeetProcessor + ParakeetForTDT from NeMo config/SPM/state_dict and validate keys."""
+    pre_cfg = nemo_cfg.get("preprocessor", {})
+    sr = int(pre_cfg.get("sample_rate", 16000))
+    processor, base_vocab_size = build_parakeet_processor_from_spm(
+        spm_path,
+        feature_size=int(pre_cfg.get("features", 80)),
+        sampling_rate=sr,
+        hop_length=int(round(float(pre_cfg.get("window_stride", 0.01)) * sr)),
+        win_length=int(round(float(pre_cfg.get("window_size", 0.025)) * sr)),
+        n_fft=int(pre_cfg.get("n_fft", 512)),
+        preemphasis=float(pre_cfg.get("preemph", 0.97)),
+    )
+
+    hf_config = build_parakeet_tdt_config_from_nemo(nemo_cfg, base_vocab_size=base_vocab_size)
+    hf_model = ParakeetForTDT(hf_config)
+    hf_sd = convert_nemo_state_dict_to_hf(nemo_sd)
+    missing, unexpected = hf_model.load_state_dict(hf_sd, strict=False)
+
+    # Allow only non-persistent buffers (e.g. inv_freq) to be absent; fail on missing weights.
+    persistent_missing = [k for k in missing if not k.endswith("encode_positions.inv_freq")]
+    if persistent_missing:
+        raise RuntimeError(f"Missing keys when converting {source_label} to ParakeetForTDT: {persistent_missing}")
+    if unexpected:
+        raise RuntimeError(f"Unexpected keys when converting {source_label} to ParakeetForTDT: {unexpected}")
+
+    hf_model.to(dtype=dtype)
+    hf_model.eval()
+    return hf_model, processor
+
+
+def _resolve_nemo_config_for_ckpt(ckpt_path: Path, base_nemo_model: str) -> dict[str, Any]:
+    """Resolve NeMo `model_config` dict from sibling `hparams.yaml` or `base_nemo_model`."""
+    for candidate in (ckpt_path.parent / "hparams.yaml", ckpt_path.parent.parent / "hparams.yaml"):
+        if candidate.is_file():
+            loaded = yaml.safe_load(candidate.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg = loaded.get("cfg", loaded)
+                if isinstance(cfg, dict) and "encoder" in cfg:
+                    return cfg
+
+    base_path = Path(base_nemo_model)
+    if base_path.is_file() and tarfile.is_tarfile(base_path):
+        with tarfile.open(base_path, "r:*") as tar:
+            members = {os.path.basename(m.name): m for m in tar.getmembers() if m.isfile()}
+            if "model_config.yaml" in members:
+                return yaml.safe_load(tar.extractfile(members["model_config.yaml"]).read())
+
+    from nemo.collections.asr.models import ASRModel
+    from omegaconf import OmegaConf
+
+    base_model = ASRModel.from_pretrained(base_nemo_model, map_location="cpu")
+    try:
+        return OmegaConf.to_container(base_model.cfg, resolve=True)  # type: ignore[return-value]
+    finally:
+        del base_model
+
+
+def _resolve_spm_path(tokenizer_dir: str | Path) -> Path:
+    """Locate a SentencePiece `.model` file inside `tokenizer_dir` (or return the file directly)."""
+    tok_path = Path(tokenizer_dir)
+    if tok_path.is_file():
+        return tok_path
+    direct = tok_path / "tokenizer.model"
+    if direct.is_file():
+        return direct
+    candidates = sorted(tok_path.glob("*.model"))
+    if candidates:
+        return candidates[0]
+    raise FileNotFoundError(f"No SentencePiece `.model` file found in '{tokenizer_dir}'.")
 
 
 def convert_nemo_to_hf(
@@ -218,49 +309,143 @@ def convert_nemo_to_hf(
             ckpt_path = tmp / "model_weights.ckpt"
             ckpt_path.write_bytes(tar.extractfile(members["model_weights.ckpt"]).read())
 
-            pre_cfg = nemo_cfg.get("preprocessor", {})
-            sr = int(pre_cfg.get("sample_rate", 16000))
-            processor, base_vocab_size = build_parakeet_processor_from_spm(
-                spm_path,
-                feature_size=int(pre_cfg.get("features", 80)),
-                sampling_rate=sr,
-                hop_length=int(round(float(pre_cfg.get("window_stride", 0.01)) * sr)),
-                win_length=int(round(float(pre_cfg.get("window_size", 0.025)) * sr)),
-                n_fft=int(pre_cfg.get("n_fft", 512)),
-                preemphasis=float(pre_cfg.get("preemph", 0.97)),
-            )
-
             nemo_sd = torch.load(ckpt_path, map_location="cpu", weights_only=False)
             if "state_dict" in nemo_sd and isinstance(nemo_sd["state_dict"], dict):
                 nemo_sd = nemo_sd["state_dict"]
 
-    hf_config = build_parakeet_tdt_config_from_nemo(nemo_cfg, base_vocab_size=base_vocab_size)
-    hf_model = ParakeetForTDT(hf_config)
-    hf_sd = convert_nemo_state_dict_to_hf(nemo_sd)
-    missing, unexpected = hf_model.load_state_dict(hf_sd, strict=False)
+            return _instantiate_and_load_hf_model(
+                nemo_sd=nemo_sd,
+                nemo_cfg=nemo_cfg,
+                spm_path=spm_path,
+                dtype=dtype,
+                source_label=".nemo",
+            )
 
-    # Allow only non-persistent buffers (e.g. inv_freq) to be absent; fail on missing weights.
-    persistent_missing = [k for k in missing if not k.endswith("encode_positions.inv_freq")]
-    if persistent_missing:
-        raise RuntimeError(f"Missing keys when converting .nemo to ParakeetForTDT: {persistent_missing}")
-    if unexpected:
-        raise RuntimeError(f"Unexpected keys when converting .nemo to ParakeetForTDT: {unexpected}")
 
-    hf_model.to(dtype=dtype)
-    hf_model.eval()
-    return hf_model, processor
+def convert_ckpt_to_hf(
+    ckpt_path: str | Path,
+    *,
+    base_nemo_model: str = "nvidia/parakeet-tdt-0.6b-v3",
+    tokenizer_dir: str | Path = "tokenizers/tokenizer_spe_unigram_v512",
+    dtype: torch.dtype = torch.float32,
+) -> tuple[ParakeetForTDT, ParakeetProcessor]:
+    """Convert a PyTorch Lightning `.ckpt` FastConformer-TDT checkpoint into HF `(ParakeetForTDT, ParakeetProcessor)`."""
+    ckpt = Path(ckpt_path)
+    if not ckpt.is_file():
+        raise FileNotFoundError(f"Lightning checkpoint not found: {ckpt}")
+
+    spm_path = _resolve_spm_path(tokenizer_dir)
+    nemo_cfg = _resolve_nemo_config_for_ckpt(ckpt, base_nemo_model=base_nemo_model)
+
+    raw_ckpt = torch.load(ckpt, map_location="cpu", weights_only=False)
+    nemo_sd = raw_ckpt["state_dict"] if isinstance(raw_ckpt, dict) and isinstance(raw_ckpt.get("state_dict"), dict) else raw_ckpt
+    if not isinstance(nemo_sd, dict):
+        raise ValueError(f"Expected dict state_dict in checkpoint '{ckpt}', got {type(nemo_sd).__name__}.")
+
+    return _instantiate_and_load_hf_model(
+        nemo_sd=nemo_sd,
+        nemo_cfg=nemo_cfg,
+        spm_path=spm_path,
+        dtype=dtype,
+        source_label=".ckpt",
+    )
 
 
 def load_parakeet_model_and_processor(
-    model_path: str,
+    model_path: str | Path,
     dtype: torch.dtype = torch.float32,
+    *,
+    base_nemo_model: str = "nvidia/parakeet-tdt-0.6b-v3",
+    tokenizer_dir: str | Path | None = None,
+    local_files_only: bool = False,
 ) -> tuple[ParakeetForTDT, ParakeetProcessor]:
-    """Load `(ParakeetForTDT, AutoProcessor)` from either a `.nemo` file or a HF repo/directory."""
+    """Load `(ParakeetForTDT, AutoProcessor)` from `.nemo`, `.ckpt`, local HF dir, or HF Hub repo."""
     path = Path(model_path)
     if path.suffix == ".nemo" or (path.is_file() and tarfile.is_tarfile(path)):
         return convert_nemo_to_hf(path, dtype=dtype)
+    if path.suffix == ".ckpt" and path.is_file():
+        return convert_ckpt_to_hf(
+            path,
+            base_nemo_model=base_nemo_model,
+            tokenizer_dir=tokenizer_dir or "tokenizers/tokenizer_spe_unigram_v512",
+            dtype=dtype,
+        )
 
-    model = AutoModelForTDT.from_pretrained(model_path, dtype=dtype)
-    processor = AutoProcessor.from_pretrained(model_path)
+    load_kwargs: dict[str, Any] = {"local_files_only": bool(local_files_only or path.is_dir())}
+    cfg_file = path / "config.json" if path.is_dir() else None
+    has_quant_cfg = False
+    if cfg_file and cfg_file.is_file():
+        has_quant_cfg = '"quantization_config"' in cfg_file.read_text(encoding="utf-8")
+    if not has_quant_cfg:
+        load_kwargs["dtype"] = dtype
+
+    model = AutoModelForTDT.from_pretrained(str(model_path), **load_kwargs)
+    processor = AutoProcessor.from_pretrained(str(model_path), local_files_only=bool(local_files_only or path.is_dir()))
     model.eval()
     return model, processor
+
+
+@torch.no_grad()
+def verify_nemo_hf_parity(
+    nemo_model_or_path: Any,
+    hf_model: ParakeetForTDT,
+    processor: ParakeetProcessor,
+    sample_waveforms: Sequence[Any],
+    sample_rate: int = 16000,
+) -> dict[str, Any]:
+    """Verify greedy decoding transcript parity between a NeMo ASR model and converted HF ParakeetForTDT."""
+    if not sample_waveforms:
+        raise ValueError("sample_waveforms must contain at least one audio waveform.")
+
+    waveforms = [np.asarray(w, dtype=np.float32) for w in sample_waveforms]
+
+    if isinstance(nemo_model_or_path, (str, Path)):
+        from nemo.collections.asr.models import ASRModel
+
+        p = Path(nemo_model_or_path)
+        if p.suffix == ".nemo":
+            nemo_model = ASRModel.restore_from(str(p), map_location="cpu")
+        elif p.suffix == ".ckpt":
+            nemo_model = ASRModel.load_from_checkpoint(str(p), map_location="cpu")
+        else:
+            nemo_model = ASRModel.from_pretrained(str(nemo_model_or_path), map_location="cpu")
+    else:
+        nemo_model = nemo_model_or_path
+
+    nemo_model.eval()
+    raw_nemo_out = nemo_model.transcribe(waveforms, batch_size=len(waveforms), verbose=False)
+    nemo_transcripts = [getattr(item, "text", str(item)) for item in raw_nemo_out]
+
+    hf_model.eval()
+    hf_device = next(hf_model.parameters()).device
+    gen_kwargs: dict[str, Any] = {}
+    if getattr(hf_model.generation_config, "decoder_start_token_id", None) is None:
+        blank_id = getattr(hf_model.config, "blank_token_id", None)
+        if blank_id is not None:
+            gen_kwargs["decoder_start_token_id"] = int(blank_id)
+    if getattr(hf_model.generation_config, "pad_token_id", None) is None:
+        pad_id = getattr(hf_model.config, "pad_token_id", getattr(hf_model.config, "blank_token_id", None))
+        if pad_id is not None:
+            gen_kwargs["pad_token_id"] = int(pad_id)
+
+    inputs = processor(waveforms, sampling_rate=int(sample_rate), return_tensors="pt", padding=True)
+    inputs = {k: v.to(hf_device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
+    gen_out = hf_model.generate(**inputs, **gen_kwargs)
+    sequences = gen_out.sequences if hasattr(gen_out, "sequences") else gen_out
+    hf_transcripts = processor.batch_decode(sequences, skip_special_tokens=True)
+
+    from rapidfuzz.distance import Levenshtein
+
+    cer_diffs: list[float] = []
+    for n_txt, h_txt in zip(nemo_transcripts, hf_transcripts):
+        dist = int(Levenshtein.distance(list(n_txt), list(h_txt)))
+        cer_diffs.append(float(dist / max(1, len(n_txt), len(h_txt))))
+
+    return {
+        "nemo_transcripts": nemo_transcripts,
+        "hf_transcripts": hf_transcripts,
+        "per_sample_cer_diff": cer_diffs,
+        "cer_diff": float(sum(cer_diffs) / max(1, len(cer_diffs))),
+        "max_cer_diff": float(max(cer_diffs, default=0.0)),
+        "exact_match": bool(all(n == h for n, h in zip(nemo_transcripts, hf_transcripts))),
+    }
