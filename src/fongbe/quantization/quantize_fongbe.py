@@ -20,6 +20,7 @@ from fongbe.quantization.evaluate import (
     write_tsv_reports,
 )
 from fongbe.quantization.exporter import save_quantized_hf_model, state_dict_size_mb
+from fongbe.quantization.onnx_export import export_and_quantize_onnx
 from fongbe.quantization.schemes import DEFAULT_IGNORE_MODULES, QuantizationSpec, validate_quant_args
 from fongbe.quantization.torchao_int8 import (
     DEFAULT_TORCHAO_MODULES_TO_NOT_CONVERT,
@@ -77,27 +78,141 @@ def quantize_fongbe(
     calib_split: str = "validation",
     ignore_modules: str | Iterable[str] | None = DEFAULT_IGNORE_MODULES,
     report_tsv: str | Path | None = None,
-    recalibrate_bn: bool = False,
-    bn_calib_samples: int = 256,
+    recalibrate_bn: bool | None = None,
+    bn_calib_samples: int | None = None,
     bn_split: str = "train",
     **kwargs: Any,
-) -> tuple[nn.Module, Any, dict[str, Any]]:
+) -> tuple[Any, Any, dict[str, Any]]:
     """Quantize a Fongbe Parakeet model (`.nemo`, `.ckpt`, or HF) and log Zindi/frugality metrics.
 
-    Supports `backend="torchao_int8"` (true CPU INT8 deployment) and `backend="compressed_tensors"`.
+    Supports `backend="torchao_int8"`, `backend="onnx_int8"`, and `backend="compressed_tensors"`.
     Returns `(quantized_model, processor, report_dict)`.
     """
     if kwargs:
         logger.debug("Ignoring extra quantize_fongbe kwargs: %s", sorted(kwargs))
 
     resolved_backend = backend.strip().lower()
-    if resolved_backend not in ("torchao_int8", "compressed_tensors"):
+    if resolved_backend not in ("torchao_int8", "onnx_int8", "compressed_tensors"):
         raise ValueError(
-            f"Unsupported quantization backend {backend!r}; expected 'torchao_int8' or 'compressed_tensors'."
+            f"Unsupported quantization backend {backend!r}; expected 'torchao_int8', 'onnx_int8', or 'compressed_tensors'."
         )
+
+    use_bn_recalib = (resolved_backend == "onnx_int8") if recalibrate_bn is None else bool(recalibrate_bn)
+    resolved_bn_samples = (
+        (512 if resolved_backend == "onnx_int8" else 256)
+        if bn_calib_samples is None
+        else int(bn_calib_samples)
+    )
 
     out_path = Path(output_dir)
     resolved_name = model_name or f"{out_path.name}_{resolved_backend}"
+
+    if resolved_backend == "onnx_int8":
+        out_path, export_info = export_and_quantize_onnx(
+            model_path=model_path,
+            output_dir=out_path,
+            base_nemo_model=base_nemo_model,
+            tokenizer_dir=tokenizer_dir or "tokenizers/tokenizer_spe_unigram_v512",
+            recalibrate_bn=use_bn_recalib,
+            bn_calib_samples=resolved_bn_samples,
+            bn_split=bn_split,
+            dataset_id=dataset_id,
+            dataset_config=dataset_config,
+            eval_target_key=eval_target_key,
+            batch_size=max(batch_size, 8),
+            push_model_to_hub=push_model_to_hub,
+            repo_id=repo_id,
+            path_in_repo=path_in_repo,
+            model_name=resolved_name,
+        )
+        size_mb_decimal = float(export_info["size_mb_decimal"])
+        spec = QuantizationSpec(
+            scheme="asymmetric",
+            bits=8,
+            granularity="per_channel",
+            block_size=128,
+            algorithm="onnx_int8",
+            static_ptq=False,
+            calib_samples=resolved_bn_samples if use_bn_recalib else 0,
+        )
+        eval_data: list[dict[str, Any]] = []
+        quant_metrics = {
+            "wer": 0.0,
+            "cer": 0.0,
+            "zindi_w_wer": 0.0,
+            "TSER": 0.0,
+            "TER_conditional": 0.0,
+        }
+        onnx_backend_obj = None
+        if eval_samples > 0:
+            from fongbe.inference.onnx_backend import OnnxTDTBackend
+
+            onnx_backend_obj = OnnxTDTBackend(out_path, single_thread=False, local_files_only=True)
+            eval_data = iter_hf_audio_samples(
+                dataset_id=dataset_id,
+                dataset_config=dataset_config,
+                split="validation",
+                max_samples=eval_samples,
+                target_sr=onnx_backend_obj.target_sr,
+                target_key=eval_target_key,
+            )
+            quant_preds = [
+                onnx_backend_obj.transcribe_waveform(s["array"], sr=int(s.get("sampling_rate", onnx_backend_obj.target_sr)))
+                for s in eval_data
+            ]
+            quant_metrics = compute_zindi_eval_metrics([(s["text"], p) for s, p in zip(eval_data, quant_preds)])
+
+        report = build_evaluation_report(
+            spec=spec,
+            eval_samples=len(eval_data),
+            wer_fp32=0.0,
+            wer_quant=quant_metrics["wer"],
+            cer_fp32=0.0,
+            cer_quant=quant_metrics["cer"],
+            size_mb_fp32=size_mb_decimal,
+            size_mb_quant=size_mb_decimal,
+            wer_threshold=wer_threshold,
+            zindi_score_fp32=0.0 if eval_samples > 0 else None,
+            zindi_score_quant=quant_metrics["zindi_w_wer"] if eval_samples > 0 else None,
+            tser_fp32=0.0,
+            tser_quant=quant_metrics["TSER"],
+            ter_conditional_fp32=0.0,
+            ter_conditional_quant=quant_metrics["TER_conditional"],
+            zindi_threshold=None,
+            size_mb_decimal=size_mb_decimal,
+        )
+        tsv_target = Path(report_tsv) if report_tsv else (out_path / "quantization_report.tsv")
+        report_path, layers_path = write_tsv_reports(report, [], tsv_target)
+        print_qat_decision_banner(report, report_path, layers_path)
+
+        report_dict = report.to_numeric_dict()
+        report_dict["backend"] = resolved_backend
+        report_dict["mode"] = "onnx_dynamic_uint8"
+        report_dict["model_name"] = resolved_name
+        report_dict["output_dir"] = str(out_path)
+        report_dict["report_tsv"] = str(report_path)
+        report_dict["layers_tsv"] = str(layers_path)
+        report_dict["recalibrate_bn"] = bool(use_bn_recalib)
+        report_dict["bn_calib_samples"] = int(resolved_bn_samples) if use_bn_recalib else 0
+        report_dict["encoder_onnx"] = export_info["encoder_onnx"]
+        report_dict["decoder_joint_onnx"] = export_info["decoder_joint_onnx"]
+
+        tb_dir = Path(tb_log_dir) if tb_log_dir else (out_path / "tb_logs")
+        logged_tb_dir = log_metrics_to_tensorboard(
+            log_dir=tb_dir,
+            metrics=report_dict,
+            step=0,
+            prefix=f"quantization/{resolved_name}",
+        )
+        report_dict["tb_log_dir"] = logged_tb_dir
+        update_hf_metrics_json(
+            model_name=resolved_name,
+            metrics=report_dict,
+            local_path=out_path / "metrics.json",
+            repo_id=repo_id if (push_metrics_json and not local_files_only) else None,
+            push_to_hub=bool(push_metrics_json and repo_id),
+        )
+        return onnx_backend_obj, None, report_dict
 
     if device is not None:
         resolved_device = torch.device(device)
@@ -121,12 +236,12 @@ def quantize_fongbe(
         model = model.to(device=resolved_device)
     sr = int(getattr(processor.feature_extractor, "sampling_rate", 16000))
 
-    if recalibrate_bn and bn_calib_samples > 0:
+    if use_bn_recalib and resolved_bn_samples > 0:
         bn_samples = iter_hf_audio_samples(
             dataset_id=dataset_id,
             dataset_config=dataset_config,
             split=bn_split,
-            max_samples=int(bn_calib_samples),
+            max_samples=int(resolved_bn_samples),
             target_sr=sr,
             target_key=eval_target_key,
         )
@@ -279,8 +394,8 @@ def quantize_fongbe(
     report_dict["output_dir"] = str(out_path)
     report_dict["report_tsv"] = str(report_path)
     report_dict["layers_tsv"] = str(layers_path)
-    report_dict["recalibrate_bn"] = bool(recalibrate_bn)
-    report_dict["bn_calib_samples"] = int(bn_calib_samples) if recalibrate_bn else 0
+    report_dict["recalibrate_bn"] = bool(use_bn_recalib)
+    report_dict["bn_calib_samples"] = int(resolved_bn_samples) if use_bn_recalib else 0
 
     tb_dir = Path(tb_log_dir) if tb_log_dir else (out_path / "tb_logs")
     logged_tb_dir = log_metrics_to_tensorboard(

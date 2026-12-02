@@ -104,11 +104,11 @@ def quantize(
         repo_id: Hugging Face Hub repo ID for metrics/TensorBoard uploads.
         path_in_repo: Optional subdirectory inside HF Hub repo when uploading model artifacts.
     """
-    if backend.strip().lower() == "torchao_int8":
+    if backend.strip().lower() in ("torchao_int8", "onnx_int8"):
         _, _, report_dict = quantize_fongbe(
             model_path=model_path,
             output_dir=output_dir,
-            backend="torchao_int8",
+            backend=backend,
             mode=mode,
             model_name=model_name,
             eval_samples=eval_samples,

@@ -28,6 +28,7 @@ from fongbe.quantization.evaluate import (
     write_tsv_reports,
 )
 from fongbe.quantization.exporter import save_quantized_hf_model
+from fongbe.quantization.onnx_export import export_and_quantize_onnx
 from fongbe.quantization.qat import (
     prepare_nemo_encoder_for_qat,
     run_qat_fongbe,
@@ -62,6 +63,7 @@ __all__ = [
     "convert_ckpt_to_hf",
     "convert_nemo_state_dict_to_hf",
     "convert_nemo_to_hf",
+    "export_and_quantize_onnx",
     "load_parakeet_model_and_processor",
     "normalize_ignore_modules",
     "prepare_nemo_encoder_for_qat",

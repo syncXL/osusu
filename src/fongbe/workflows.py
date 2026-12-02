@@ -50,8 +50,15 @@ def sweep_weight_average(*args: Any, **kwargs: Any):
 
 
 def quantize_fongbe(*args: Any, **kwargs: Any):
-    """Quantize a Parakeet checkpoint (TorchAO CPU INT8 or compressed-tensors) and log metrics."""
+    """Quantize a Parakeet checkpoint (`torchao_int8`, `onnx_int8`, or `compressed_tensors`)."""
     from fongbe.quantization.quantize_fongbe import quantize_fongbe as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def export_and_quantize_onnx(*args: Any, **kwargs: Any):
+    """Export a NeMo checkpoint on CPU FP32 with BN recalibration and quantize encoder to INT8 ONNX."""
+    from fongbe.quantization.onnx_export import export_and_quantize_onnx as _impl
 
     return _impl(*args, **kwargs)
 
@@ -133,6 +140,7 @@ def evaluate_and_log_metrics(
     model_name: str,
     model_source: str | Path,
     *,
+    subfolder: str | None = None,
     dataset_id: str = "nolimitsxl/osusu",
     dataset_config: str | None = "zindi_fon",
     split: str = "validation",
@@ -151,8 +159,8 @@ def evaluate_and_log_metrics(
     local_files_only: bool = True,
     load_dataset_fn: Any = None,
 ) -> dict[str, Any]:
-    """Evaluate any model configuration on HF audio splits and log Zindi/WER/RTF + TB + metrics.json."""
-    from datasets import Audio, load_dataset
+    """Evaluate any model configuration (HF, TorchAO, or ONNX) on HF splits and log Zindi/RTF + TB + metrics.json."""
+    import datasets
 
     from fongbe.dataprep.audio import decode_audio_sample
     from fongbe.dataprep.filter_uncertain import extract_transcript
@@ -164,16 +172,17 @@ def evaluate_and_log_metrics(
     )
     from fongbe.inference.runner import FongbeInferenceEngine
 
-    ds_loader = load_dataset_fn or load_dataset
+    ds_loader = load_dataset_fn or datasets.load_dataset
     ds_kwargs: dict[str, Any] = {"split": split, "streaming": True}
     if dataset_config is not None:
         ds_kwargs["name"] = dataset_config
     stream = ds_loader(dataset_id, **ds_kwargs)
     if hasattr(stream, "cast_column"):
-        stream = stream.cast_column("audio", Audio(decode=False))
+        stream = stream.cast_column("audio", datasets.Audio(decode=False))
 
     engine = FongbeInferenceEngine(
         model_dir=model_source,
+        subfolder=subfolder,
         lm_path=lm_path,
         beam_size=beam_size,
         lm_alpha=lm_alpha,
@@ -225,7 +234,7 @@ def evaluate_and_log_metrics(
         model_name=model_name,
         metrics=metrics,
         local_path=tb_target.parent / "metrics.json",
-        repo_id=repo_id if (push_metrics_json and not local_files_only) else None,
+        repo_id=repo_id if push_metrics_json else None,
         push_to_hub=bool(push_metrics_json and repo_id),
     )
     return metrics
@@ -236,6 +245,7 @@ def inference_test_with_boosting(
     csv_path: str | Path | None = None,
     root_dir: str | Path | None = None,
     *,
+    subfolder: str | None = None,
     dataset_id: str | None = "nolimitsxl/fongbe-zindi",
     dataset_config: str | None = None,
     split: str = "test",
@@ -254,6 +264,7 @@ def inference_test_with_boosting(
     weights_paths: Sequence[str | Path] | None = None,
     frugality_report_json: str | Path | None = None,
     allow_network: bool = False,
+    local_files_only: bool = True,
     load_dataset_fn: Any = None,
 ) -> tuple[list[dict[str, str]], dict[str, Any] | None]:
     """Run offline boosted inference on a local CSV or HF dataset split and optionally check frugality."""
@@ -262,6 +273,7 @@ def inference_test_with_boosting(
     resolved_output = Path(output_csv) if output_csv is not None else Path("submission.csv")
     engine = FongbeInferenceEngine(
         model_dir=model_dir,
+        subfolder=subfolder,
         lm_path=lm_path,
         beam_size=beam_size,
         lm_alpha=lm_alpha,
@@ -269,7 +281,7 @@ def inference_test_with_boosting(
         use_vad=use_vad,
         vad_onnx_path=vad_onnx_path,
         device=device,
-        local_files_only=True,
+        local_files_only=local_files_only,
     )
 
     temp_stage: tempfile.TemporaryDirectory | None = None
@@ -342,6 +354,8 @@ def inference_test_with_boosting(
         ]
         if lm_path is not None:
             cmd_parts.extend(["--lm-path", shlex.quote(str(lm_path))])
+        if subfolder is not None:
+            cmd_parts.extend(["--subfolder", shlex.quote(str(subfolder))])
         if use_vad:
             cmd_parts.append("--use-vad")
         if vad_onnx_path is not None:

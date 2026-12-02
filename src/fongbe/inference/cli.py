@@ -8,7 +8,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Offline single-thread CPU/GPU inference CLI for Fongbe Parakeet ASR."
     )
-    parser.add_argument("--model-dir", required=True, help="Path to local quantized/FP HF Parakeet directory.")
+    parser.add_argument("--model-dir", required=True, help="Path to local quantized/FP HF or ONNX Parakeet directory.")
+    parser.add_argument("--subfolder", default=None, help="Optional HF repo subfolder for ONNX models.")
     parser.add_argument("--csv", required=True, help="Input CSV with columns id/ID and audio_path.")
     parser.add_argument("--root", default=None, help="Root directory for relative audio_path entries.")
     parser.add_argument("--output", required=True, help="Output Zindi submission CSV path (ID,Target).")
@@ -38,6 +39,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     engine = FongbeInferenceEngine(
         model_dir=args.model_dir,
+        subfolder=args.subfolder,
         lm_path=args.lm_path,
         beam_size=args.beam_size,
         lm_alpha=args.lm_alpha,

@@ -9,27 +9,26 @@ import wave
 
 import numpy as np
 import soundfile as sf
-import torch
 
-from fongbe.boosting.kenlm_builder import TokenKenLMScorer
-from fongbe.boosting.tdt_beam import TDTBeamSearchDecoder
-from fongbe.boosting.vad import OfflineSileroVAD
 from fongbe.dataprep.audio import _resample_waveform
 from fongbe.dataprep.text import format_for_submission
+from fongbe.inference.onnx_backend import OnnxTDTBackend, is_onnx_model_dir
 from fongbe.inference.submission import _sanitize_cell, write_zindi_submission
 
 
 class FongbeInferenceEngine:
-    """Lightweight offline ASR inference engine for quantized or FP HF Parakeet models.
+    """Lightweight offline ASR inference engine for ONNX INT8, TorchAO INT8, or FP Parakeet models.
 
-    Avoids importing ``nemo``, ``lightning``, ``pytorch_lightning``, or ``datasets`` at
-    module import time so cold-start latency and peak RSS stay minimal under ``measure_frugality.py``.
+    Auto-detects ONNX model directories (presence of ``encoder-model*.onnx``) and routes
+    to ``OnnxTDTBackend`` without importing ``torch`` or ``transformers`` so peak RSS
+    stays minimal under ``measure_frugality.py``.
     """
 
     def __init__(
         self,
         model_dir: str | Path,
         *,
+        subfolder: str | None = None,
         lm_path: str | Path | None = None,
         beam_size: int = 1,
         lm_alpha: float = 0.3,
@@ -41,20 +40,61 @@ class FongbeInferenceEngine:
         local_files_only: bool = True,
         max_symbols_per_step: int = 10,
         duration_temperature: float = 1.0,
-        vad: OfflineSileroVAD | None = None,
-        lm_scorer: TokenKenLMScorer | None = None,
+        vad: Any = None,
+        lm_scorer: Any = None,
     ):
-        resolved_dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        model_path = Path(model_dir)
+        resolved_onnx_dir = model_path / subfolder if (subfolder and model_path.is_dir()) else model_path
+        is_onnx = is_onnx_model_dir(resolved_onnx_dir) or (
+            subfolder is not None and not model_path.exists() and "onnx" in str(subfolder).lower()
+        )
+
         enforce_single = (
             bool(single_thread)
             if single_thread is not None
-            else (resolved_dev.type == "cpu" and os.environ.get("OMP_NUM_THREADS") == "1")
+            else (os.environ.get("OMP_NUM_THREADS") == "1" or (device or "cpu") == "cpu")
         )
-        if enforce_single:
+
+        if is_onnx:
+            self.backend = OnnxTDTBackend(
+                model_dir=model_dir,
+                subfolder=subfolder,
+                lm_path=lm_path,
+                beam_size=beam_size,
+                lm_alpha=lm_alpha,
+                lm_beta=lm_beta,
+                use_vad=use_vad,
+                vad_onnx_path=vad_onnx_path,
+                single_thread=enforce_single,
+                local_files_only=local_files_only,
+                max_symbols_per_step=max_symbols_per_step,
+                duration_temperature=duration_temperature,
+                vad=vad,
+                lm_scorer=lm_scorer,
+            )
+            self.is_onnx = True
+            self.target_sr = self.backend.target_sr
+            self.model = None
+            self.processor = None
+            self.vad = self.backend.vad
+            self.lm_scorer = self.backend.lm_scorer
+            self.decoder = None
+            self.device = "cpu"
+            return
+
+        import torch
+
+        from fongbe.boosting.kenlm_builder import TokenKenLMScorer
+        from fongbe.boosting.tdt_beam import TDTBeamSearchDecoder
+        from fongbe.boosting.vad import OfflineSileroVAD
+
+        resolved_dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        if enforce_single and resolved_dev.type == "cpu":
             torch.set_num_threads(1)
 
+        self.is_onnx = False
+        self.backend = None
         self.device = resolved_dev
-        model_path = Path(model_dir)
         is_nemo_or_ckpt = model_path.suffix in (".nemo", ".ckpt") and model_path.is_file()
 
         if is_nemo_or_ckpt:
@@ -87,11 +127,11 @@ class FongbeInferenceEngine:
         self.processor = processor
         self.target_sr = int(getattr(processor.feature_extractor, "sampling_rate", 16000))
 
-        self.vad: OfflineSileroVAD | None = vad
+        self.vad = vad
         if use_vad and self.vad is None:
             self.vad = OfflineSileroVAD(vad_onnx_path=vad_onnx_path)
 
-        self.lm_scorer: TokenKenLMScorer | None = lm_scorer
+        self.lm_scorer = lm_scorer
         if lm_path is not None and self.lm_scorer is None:
             self.lm_scorer = TokenKenLMScorer(lm_path)
 
@@ -108,6 +148,9 @@ class FongbeInferenceEngine:
 
     def transcribe_waveform(self, wav: np.ndarray, sr: int = 16000) -> str:
         """Transcribe a single mono/stereo audio array with optional VAD chunking + TDT/LM search."""
+        if self.is_onnx and self.backend is not None:
+            return self.backend.transcribe_waveform(wav, sr=int(sr))
+
         arr = np.asarray(wav, dtype=np.float32)
         if arr.ndim > 1:
             arr = arr.mean(axis=1).astype(np.float32, copy=False)
@@ -124,6 +167,11 @@ class FongbeInferenceEngine:
             return " ".join(p.strip() for p in parts if p and p.strip()).strip()
 
         return self.decoder.transcribe_waveform(arr, sample_rate=self.target_sr).strip()
+
+    def transcribe_file(self, audio_path: str | Path) -> str:
+        """Lazily read and transcribe a single audio file via ``soundfile``."""
+        wav, sr = sf.read(str(audio_path), dtype="float32")
+        return self.transcribe_waveform(np.asarray(wav, dtype=np.float32), sr=int(sr))
 
     def transcribe_csv(
         self,

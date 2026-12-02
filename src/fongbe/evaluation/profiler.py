@@ -31,7 +31,14 @@ _DEFAULT_THREADS = {
 
 
 def _official_script_default_path() -> Path:
-    return Path(__file__).resolve().parents[3] / "data" / "measure_frugality.py"
+    candidates = (
+        Path(__file__).resolve().parents[1] / "utils" / "measure_frugality.py",
+        Path(__file__).resolve().parents[3] / "data" / "measure_frugality.py",
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return candidates[0]
 
 
 def _load_official_frugality_module(script_path: str | Path | None = None):
