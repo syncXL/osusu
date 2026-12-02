@@ -282,6 +282,7 @@ def transcribe_samples(
     if hasattr(model, "ct_decompress_hook"):
         ModelCompressor.from_pretrained_model(model).decompress_model(model)
     model.eval()
+    model = model.to(device=device, dtype=torch.float32)
     preds: list[str] = []
     gen_kwargs: dict[str, Any] = {}
     if getattr(model.generation_config, "decoder_start_token_id", None) is None:
@@ -298,7 +299,11 @@ def transcribe_samples(
         arrays = [s["array"] for s in chunk]
         sr = int(chunk[0].get("sampling_rate", 16000))
         inputs = processor(arrays, sampling_rate=sr, return_tensors="pt", padding=True)
-        inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
+        inputs = {
+           k: v.to(device=device, dtype=model.dtype if v.is_floating_point() else v.dtype)
+            if isinstance(v, torch.Tensor) else v
+            for k, v in inputs.items()
+        }
         gen_out = model.generate(**inputs, **gen_kwargs)
         sequences = gen_out.sequences if hasattr(gen_out, "sequences") else gen_out
         decoded = processor.batch_decode(sequences, skip_special_tokens=True)
