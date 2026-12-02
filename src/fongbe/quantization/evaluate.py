@@ -273,41 +273,60 @@ def transcribe_samples(
     samples: Sequence[dict[str, Any]],
     device: torch.device | str = "cpu",
     batch_size: int = 4,
+    beam_size: int = 1,
 ) -> list[str]:
-    """Run greedy decoding on HF ParakeetForTDT and return decoded transcripts."""
+    """Run TDT greedy/beam decoding via ``TDTBeamSearchDecoder`` and return decoded transcripts."""
     if not samples:
         return []
-    # ParakeetForTDT.generate() calls get_audio_features() -> encoder() before forward(),
-    # bypassing top-level ct_decompress_hook; decompress explicitly if still compressed.
+    # Compressed-tensors checkpoints decompress encoder weights explicitly before forward.
     if hasattr(model, "ct_decompress_hook"):
         ModelCompressor.from_pretrained_model(model).decompress_model(model)
     model.eval()
-    model = model.to(device=device, dtype=torch.float32)
-    preds: list[str] = []
-    gen_kwargs: dict[str, Any] = {}
-    if getattr(model.generation_config, "decoder_start_token_id", None) is None:
-        blank_id = getattr(model.config, "blank_token_id", None)
-        if blank_id is not None:
-            gen_kwargs["decoder_start_token_id"] = int(blank_id)
-    if getattr(model.generation_config, "pad_token_id", None) is None:
-        pad_id = getattr(model.config, "pad_token_id", getattr(model.config, "blank_token_id", None))
-        if pad_id is not None:
-            gen_kwargs["pad_token_id"] = int(pad_id)
+    model = model.to(device=device)
 
-    for start in range(0, len(samples), batch_size):
-        chunk = samples[start : start + batch_size]
+    from fongbe.boosting.tdt_beam import TDTBeamSearchDecoder
+
+    decoder = TDTBeamSearchDecoder(model, processor, beam_size=beam_size)
+    enc_dtype = decoder._model_input_dtype()
+
+    preds: list[str] = []
+    step = max(1, int(batch_size))
+    for start in range(0, len(samples), step):
+        chunk = samples[start : start + step]
         arrays = [s["array"] for s in chunk]
         sr = int(chunk[0].get("sampling_rate", 16000))
         inputs = processor(arrays, sampling_rate=sr, return_tensors="pt", padding=True)
-        inputs = {
-           k: v.to(device=device, dtype=model.dtype if v.is_floating_point() else v.dtype)
-            if isinstance(v, torch.Tensor) else v
-            for k, v in inputs.items()
-        }
-        gen_out = model.generate(**inputs, **gen_kwargs)
-        sequences = gen_out.sequences if hasattr(gen_out, "sequences") else gen_out
-        decoded = processor.batch_decode(sequences, skip_special_tokens=True)
-        preds.extend(decoded)
+        input_features = inputs["input_features"].to(device=device, dtype=enc_dtype)
+        attention_mask = inputs.get("attention_mask")
+        if attention_mask is not None:
+            attention_mask = attention_mask.to(device=device)
+
+        try:
+            enc_out = model.get_audio_features(
+                input_features=input_features,
+                attention_mask=attention_mask,
+                output_attention_mask=True,
+            )
+        except TypeError:
+            enc_out = model.get_audio_features(
+                input_features=input_features,
+                attention_mask=attention_mask,
+            )
+
+        enc_proj = enc_out.pooler_output
+        enc_mask = getattr(enc_out, "attention_mask", None)
+        for idx in range(len(chunk)):
+            if enc_proj.shape[1] <= 0:
+                preds.append("")
+                continue
+            t_valid = int(enc_mask[idx].sum().item()) if enc_mask is not None else int(enc_proj.shape[1])
+            t_valid = max(0, min(t_valid, int(enc_proj.shape[1])))
+            if t_valid <= 0:
+                preds.append("")
+            elif decoder.beam_size == 1 and decoder.lm_scorer is None:
+                preds.append(decoder._decode_greedy_fast(enc_proj[idx], t_valid))
+            else:
+                preds.append(decoder._decode_beam(enc_proj[idx], t_valid))
     return preds
 
 

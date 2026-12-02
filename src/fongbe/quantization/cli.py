@@ -148,7 +148,7 @@ def quantize(
     )
 
     resolved_device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    target_dtype = torch.float16 if resolved_device.type == "cuda" else torch.float32
+    target_dtype = torch.float32
 
     model, processor = load_parakeet_model_and_processor(model_path, dtype=target_dtype)
     model.to(resolved_device)

@@ -106,7 +106,7 @@ def quantize_fongbe(
     else:
         resolved_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    target_dtype = torch.float16 if resolved_device.type == "cuda" else torch.float32
+    target_dtype = torch.float32
 
     model, processor = load_parakeet_model_and_processor(
         model_path,
@@ -115,7 +115,10 @@ def quantize_fongbe(
         tokenizer_dir=tokenizer_dir,
         local_files_only=local_files_only,
     )
-    model.to(resolved_device)
+    if not getattr(model.config, "quantization_config", None):
+        model = model.to(device=resolved_device, dtype=torch.float32)
+    else:
+        model = model.to(device=resolved_device)
     sr = int(getattr(processor.feature_extractor, "sampling_rate", 16000))
 
     if recalibrate_bn and bn_calib_samples > 0:
@@ -161,7 +164,11 @@ def quantize_fongbe(
         fp32_metrics = compute_zindi_eval_metrics(fp32_pairs)
 
     layer_diagnostics: list[LayerQuantDiagnostics] = []
+    post_quant_device = resolved_device
     if resolved_backend == "torchao_int8":
+        if resolved_device.type != "cpu":
+            model = model.to(device="cpu", dtype=torch.float32)
+        post_quant_device = torch.device("cpu")
         spec = QuantizationSpec(
             scheme="symmetric",
             bits=8,
@@ -236,7 +243,7 @@ def quantize_fongbe(
     }
     if eval_samples > 0 and eval_data:
         quant_preds = transcribe_samples(
-            model, processor, eval_data, device=resolved_device, batch_size=batch_size
+            model, processor, eval_data, device=post_quant_device, batch_size=batch_size
         )
         quant_pairs = [(s["text"], p) for s, p in zip(eval_data, quant_preds)]
         quant_metrics = compute_zindi_eval_metrics(quant_pairs)

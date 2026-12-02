@@ -417,22 +417,10 @@ def verify_nemo_hf_parity(
     nemo_transcripts = [getattr(item, "text", str(item)) for item in raw_nemo_out]
 
     hf_model.eval()
-    hf_device = next(hf_model.parameters()).device
-    gen_kwargs: dict[str, Any] = {}
-    if getattr(hf_model.generation_config, "decoder_start_token_id", None) is None:
-        blank_id = getattr(hf_model.config, "blank_token_id", None)
-        if blank_id is not None:
-            gen_kwargs["decoder_start_token_id"] = int(blank_id)
-    if getattr(hf_model.generation_config, "pad_token_id", None) is None:
-        pad_id = getattr(hf_model.config, "pad_token_id", getattr(hf_model.config, "blank_token_id", None))
-        if pad_id is not None:
-            gen_kwargs["pad_token_id"] = int(pad_id)
+    from fongbe.boosting.tdt_beam import TDTBeamSearchDecoder
 
-    inputs = processor(waveforms, sampling_rate=int(sample_rate), return_tensors="pt", padding=True)
-    inputs = {k: v.to(hf_device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
-    gen_out = hf_model.generate(**inputs, **gen_kwargs)
-    sequences = gen_out.sequences if hasattr(gen_out, "sequences") else gen_out
-    hf_transcripts = processor.batch_decode(sequences, skip_special_tokens=True)
+    decoder = TDTBeamSearchDecoder(hf_model, processor, beam_size=1)
+    hf_transcripts = [decoder.transcribe_waveform(w, sample_rate=int(sample_rate)) for w in waveforms]
 
     from rapidfuzz.distance import Levenshtein
 

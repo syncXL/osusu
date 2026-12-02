@@ -221,13 +221,15 @@ def collect_activation_stats(
                     k: v.to(device) if isinstance(v, torch.Tensor) else v
                     for k, v in batch.items()
                 }
-                if run_full_decode and hasattr(model, "generate"):
-                    gen_kwargs = {}
-                    if getattr(model.generation_config, "decoder_start_token_id", None) is None:
-                        blank_id = getattr(model.config, "blank_token_id", None)
-                        if blank_id is not None:
-                            gen_kwargs["decoder_start_token_id"] = int(blank_id)
-                    model.generate(**moved, **gen_kwargs)
+                if run_full_decode and hasattr(model, "get_audio_features"):
+                    blank_id = int(getattr(getattr(model, "config", None), "blank_token_id", 0) or 0)
+                    bs = moved["input_features"].shape[0]
+                    enc_out = model.get_audio_features(
+                        input_features=moved["input_features"],
+                        attention_mask=moved.get("attention_mask"),
+                    )
+                    dec_ids = torch.full((bs, 1), blank_id, dtype=torch.long, device=moved["input_features"].device)
+                    model(encoder_outputs=enc_out, decoder_input_ids=dec_ids)
                 elif hasattr(model, "get_audio_features"):
                     model.get_audio_features(
                         input_features=moved["input_features"],

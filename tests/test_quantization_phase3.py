@@ -520,3 +520,84 @@ def test_recalibrate_batch_norm_updates_stats_and_preserves_eval(tmp_path):
 
     # Verify workflows exposes recalibrate_batch_norm cleanly
     assert workflows.recalibrate_batch_norm is not None
+
+
+def test_transcribe_samples_uses_tdt_decoder_and_handles_half_and_int8(tmp_path):
+    import subprocess
+    import sys
+
+    from fongbe.quantization.evaluate import transcribe_samples
+
+    model, proc, base_vocab = _make_tiny_parakeet_v512()
+    # Force high duration bias (> vocab_size logits) which crashes ParakeetForTDT.generate()
+    with torch.no_grad():
+        model.joint.head.bias[:base_vocab].fill_(-1.0)
+        model.joint.head.bias[base_vocab] = 2.0
+        model.joint.head.bias[base_vocab + 1 :] = torch.tensor([-1.0, 10.0, -1.0, -1.0, -1.0])
+
+    samples = [
+        {"array": np.zeros(3200, dtype=np.float32), "sampling_rate": 16000, "text": "un"},
+        {"array": np.ones(4800, dtype=np.float32) * 0.02, "sampling_rate": 16000, "text": "ná"},
+    ]
+
+    with patch.object(model, "generate", side_effect=AssertionError("model.generate must not be called")):
+        preds_fp32 = transcribe_samples(model, proc, samples, device="cpu", batch_size=2)
+        assert len(preds_fp32) == 2
+
+        q_model, _, _ = quantize_parakeet_torchao(model, proc, tmp_path / "q_int8", mode="int8_dynamic")
+        preds_int8 = transcribe_samples(q_model, proc, samples, device="cpu", batch_size=2)
+        assert len(preds_int8) == 2
+
+    # Run CUDA FP16 & CUDA->CPU float32 quantize_fongbe verification in a clean subprocess
+    # so Triton/CUDA initialization does not inflate parent pytest VmHWM past 2 GB.
+    fp_half, fp_proc, _ = _make_tiny_parakeet_v512()
+    fp_half = fp_half.half()
+    src_half_dir = tmp_path / "src_half_hf"
+    fp_half.save_pretrained(src_half_dir)
+    fp_proc.save_pretrained(src_half_dir)
+
+    if torch.cuda.is_available():
+        env = dict(os.environ)
+        env["TRITON_CACHE_DIR"] = str(tmp_path / "triton_cache")
+        env["TRITON_HOME"] = str(tmp_path / "triton_home")
+        script = (
+            "import numpy as np, torch; "
+            "from fongbe.quantization.converter import load_parakeet_model_and_processor; "
+            "from fongbe.quantization.evaluate import transcribe_samples; "
+            f"m, p = load_parakeet_model_and_processor({str(src_half_dir)!r}, dtype=torch.float16, local_files_only=True); "
+            "m = m.to(device='cuda', dtype=torch.float16); "
+            "s = [{'array': np.zeros(3200, dtype=np.float32), 'sampling_rate': 16000, 'text': 'un'}]; "
+            "preds = transcribe_samples(m, p, s, device='cuda', batch_size=1); "
+            "assert len(preds) == 1"
+        )
+        res = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+        assert res.returncode == 0, f"stderr={res.stderr}"
+
+    seen_dtypes: list[tuple[str, torch.dtype]] = []
+
+    def _spy_quant(model, processor, output_dir, **kwargs):
+        seen_dtypes.append(("quant", next(model.parameters()).dtype))
+        return model, Path(output_dir), 0.1
+
+    with (
+        patch("fongbe.quantization.quantize_fongbe.iter_hf_audio_samples", return_value=samples),
+        patch(
+            "fongbe.quantization.quantize_fongbe.recalibrate_batch_norm",
+            side_effect=lambda m, *a, **k: seen_dtypes.append(("bn", next(m.parameters()).dtype)),
+        ),
+        patch("fongbe.quantization.quantize_fongbe.quantize_parakeet_torchao", side_effect=_spy_quant),
+    ):
+        quantize_fongbe(
+            model_path=src_half_dir,
+            output_dir=tmp_path / "out_f32",
+            backend="torchao_int8",
+            eval_samples=2,
+            repo_id=None,
+            push_metrics_json=False,
+            local_files_only=True,
+            recalibrate_bn=True,
+            bn_calib_samples=2,
+            device="cpu",
+        )
+
+    assert seen_dtypes == [("bn", torch.float32), ("quant", torch.float32)]
