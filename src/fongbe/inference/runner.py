@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import csv
+import io
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+import wave
 
 import numpy as np
 import soundfile as sf
@@ -14,7 +16,7 @@ from fongbe.boosting.tdt_beam import TDTBeamSearchDecoder
 from fongbe.boosting.vad import OfflineSileroVAD
 from fongbe.dataprep.audio import _resample_waveform
 from fongbe.dataprep.text import format_for_submission
-from fongbe.inference.submission import write_zindi_submission
+from fongbe.inference.submission import _sanitize_cell, write_zindi_submission
 
 
 class FongbeInferenceEngine:
@@ -172,4 +174,116 @@ class FongbeInferenceEngine:
             formatted_rows.append({"ID": row_id, "Target": formatted})
 
         summary = write_zindi_submission(submission_pairs, output_csv, expected_ids=expected_ids)
+        return formatted_rows, summary
+
+    def _decode_hf_audio_payload(self, audio_obj: Any) -> tuple[np.ndarray, int]:
+        if not isinstance(audio_obj, dict):
+            raise TypeError(f"Expected dict audio payload with Audio(decode=False), got {type(audio_obj).__name__}")
+        if "array" in audio_obj and audio_obj["array"] is not None:
+            return np.asarray(audio_obj["array"], dtype=np.float32), int(audio_obj.get("sampling_rate", self.target_sr))
+        raw_bytes = audio_obj.get("bytes")
+        source = io.BytesIO(raw_bytes) if raw_bytes is not None else audio_obj.get("path")
+        if source is None:
+            raise KeyError("HF audio entry must contain 'bytes', 'path', or 'array'.")
+        wav, sr = sf.read(source, dtype="float32")
+        return np.asarray(wav, dtype=np.float32), int(sr)
+
+    def transcribe_hf_dataset(
+        self,
+        dataset_id: str | None = "nolimitsxl/fongbe-zindi",
+        dataset_config: str | None = None,
+        split: str = "test",
+        output_csv: str | Path = "submission.csv",
+        *,
+        streaming: bool = True,
+        target_format: str = "diacritics",
+        limit: int | None = None,
+        load_dataset_fn: Callable[..., Any] | None = None,
+        staging_dir: str | Path | None = None,
+    ) -> tuple[list[dict[str, str]], dict[str, Any]]:
+        """Stream an HF dataset split with ``Audio(decode=False)`` and write UTF-8 Zindi CSV."""
+        if not dataset_id:
+            raise ValueError("dataset_id must be provided when csv_path is None.")
+
+        import datasets
+
+        ds_loader = load_dataset_fn or datasets.load_dataset
+        if dataset_config is not None:
+            stream = ds_loader(dataset_id, dataset_config, split=split, streaming=streaming)
+        else:
+            stream = ds_loader(dataset_id, split=split, streaming=streaming)
+
+        if hasattr(stream, "cast_column"):
+            stream = stream.cast_column("audio", datasets.Audio(decode=False))
+
+        out_path = Path(output_csv)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        stage_root = Path(staging_dir) if staging_dir is not None else None
+        staged_csv_rows: list[tuple[str, str]] = []
+        if stage_root is not None:
+            (stage_root / "wavs").mkdir(parents=True, exist_ok=True)
+
+        seen_ids: set[str] = set()
+        formatted_rows: list[dict[str, str]] = []
+        empty_count = 0
+
+        with out_path.open("w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["ID", "Target"])
+
+            for idx, row in enumerate(stream):
+                if limit is not None and idx >= int(limit):
+                    break
+
+                raw_id = row.get("id") if "id" in row else row.get("ID")
+                row_id = _sanitize_cell(raw_id)
+                if not row_id:
+                    raise KeyError(f"HF dataset row at index {idx} is missing a non-empty 'id' field.")
+                if row_id in seen_ids:
+                    raise ValueError(f"Duplicate ID detected in HF dataset stream: {row_id!r}")
+                seen_ids.add(row_id)
+
+                wav, sr = self._decode_hf_audio_payload(row["audio"])
+                raw_pred = self.transcribe_waveform(wav, sr=sr)
+                formatted = _sanitize_cell(format_for_submission(raw_pred, target_format=target_format))
+                if not formatted:
+                    empty_count += 1
+
+                writer.writerow([row_id, formatted])
+                if (idx + 1) % 32 == 0:
+                    f.flush()
+
+                formatted_rows.append({"ID": row_id, "Target": formatted})
+
+                if stage_root is not None:
+                    mono = wav.mean(axis=1) if wav.ndim > 1 else wav
+                    if sr != self.target_sr:
+                        mono = _resample_waveform(mono, sr, self.target_sr)
+                        save_sr = self.target_sr
+                    else:
+                        save_sr = sr
+                    rel_path = f"wavs/{idx:06d}.wav"
+                    pcm = np.clip(mono * 32767.0, -32768, 32767).astype("<i2")
+                    with wave.open(str(stage_root / rel_path), "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(int(save_sr))
+                        wf.writeframes(pcm.tobytes())
+                    staged_csv_rows.append((row_id, rel_path))
+
+            f.flush()
+
+        if stage_root is not None:
+            staged_csv = stage_root / "hf_frugality.csv"
+            with staged_csv.open("w", encoding="utf-8", newline="") as sf_out:
+                sw = csv.writer(sf_out)
+                sw.writerow(["id", "audio_path"])
+                sw.writerows(staged_csv_rows)
+
+        summary = {
+            "num_rows": len(formatted_rows),
+            "empty_count": empty_count,
+            "output_csv": str(out_path),
+        }
         return formatted_rows, summary

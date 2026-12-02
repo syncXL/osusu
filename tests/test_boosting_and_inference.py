@@ -353,3 +353,89 @@ def test_end_to_end_offline_inference_cli_with_measure_frugality(tmp_path):
     )
     assert wf_rep is None
     assert [r["ID"] for r in wf_rows] == ["utt_1", "utt_2"]
+
+
+def test_inference_test_with_boosting_hf_streaming_no_csv(tmp_path):
+    import io
+    import soundfile as sf
+
+    model, proc, _ = _make_tiny_parakeet_v512()
+    model_dir = tmp_path / "tiny_hf_parakeet"
+    model.save_pretrained(model_dir)
+    proc.save_pretrained(model_dir)
+
+    def _wav_bytes(samples: np.ndarray, sr: int = 16000) -> bytes:
+        buf = io.BytesIO()
+        sf.write(buf, samples, sr, format="WAV", subtype="PCM_16")
+        return buf.getvalue()
+
+    raw_rows = [
+        {"id": "test_000001", "audio": {"bytes": _wav_bytes(np.zeros(3200, dtype=np.float32), 16000), "path": "a.wav"}},
+        # Stereo 8 kHz clip to exercise mono downmix + 16 kHz resampling via soundfile
+        {"id": "test_000002", "audio": {"bytes": _wav_bytes(np.ones((1600, 2), dtype=np.float32) * 0.01, 8000), "path": "b.wav"}},
+        {"id": "test_000003", "audio": {"bytes": _wav_bytes(np.zeros(3200, dtype=np.float32), 16000), "path": "c.wav"}},
+    ]
+
+    cast_calls: list[tuple[str, bool]] = []
+
+    class _MockHFStream:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def cast_column(self, col: str, feature):
+            cast_calls.append((col, getattr(feature, "decode", True)))
+            return self
+
+        def __iter__(self):
+            return iter(self._rows)
+
+    hf_out = tmp_path / "hf_submission.csv"
+    with patch("datasets.load_dataset", return_value=_MockHFStream(raw_rows)) as mock_load:
+        rows, rep = workflows.inference_test_with_boosting(
+            model_dir=model_dir,
+            csv_path=None,
+            dataset_id="nolimitsxl/fongbe-zindi",
+            split="test",
+            streaming=True,
+            output_csv=hf_out,
+            device="cpu",
+            limit=2,
+            run_frugality_check=False,
+        )
+
+    mock_load.assert_called_once_with("nolimitsxl/fongbe-zindi", split="test", streaming=True)
+    assert cast_calls == [("audio", False)]
+    assert rep is None
+    assert [r["ID"] for r in rows] == ["test_000001", "test_000002"]
+    assert hf_out.is_file()
+    with hf_out.open("r", encoding="utf-8", newline="") as f:
+        parsed = list(csv.DictReader(f))
+    assert [r["ID"] for r in parsed] == ["test_000001", "test_000002"]
+    assert list(parsed[0].keys()) == ["ID", "Target"]
+
+    # Also verify run_frugality_check=True in HF mode when csv_path is None
+    hf_frug_out = tmp_path / "hf_frug_sub.csv"
+    frug_json = tmp_path / "hf_frugality.json"
+    with patch("datasets.load_dataset", return_value=_MockHFStream(raw_rows)):
+        frug_rows, frug_report = workflows.inference_test_with_boosting(
+            model_dir=model_dir,
+            csv_path=None,
+            dataset_id="nolimitsxl/fongbe-zindi",
+            split="test",
+            streaming=True,
+            output_csv=hf_frug_out,
+            device="cpu",
+            limit=2,
+            run_frugality_check=True,
+            frugality_report_json=frug_json,
+        )
+
+    assert [r["ID"] for r in frug_rows] == ["test_000001", "test_000002"]
+    assert frug_report is not None
+    assert frug_report["return_code"] == 0
+    assert frug_report["submission"]["missing"] == 0
+    assert frug_report["submission"]["extra"] == 0
+    assert frug_report["size_bytes"] > 0
+    assert frug_report["peak_memory_bytes"] > 0
+    assert frug_report["RTF"] is not None
+    assert frug_json.is_file()

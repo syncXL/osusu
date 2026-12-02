@@ -233,9 +233,13 @@ def evaluate_and_log_metrics(
 
 def inference_test_with_boosting(
     model_dir: str | Path,
-    csv_path: str | Path,
+    csv_path: str | Path | None = None,
     root_dir: str | Path | None = None,
     *,
+    dataset_id: str | None = "nolimitsxl/fongbe-zindi",
+    dataset_config: str | None = None,
+    split: str = "test",
+    streaming: bool = True,
     output_csv: str | Path | None = None,
     use_vad: bool = False,
     vad_onnx_path: str | Path | None = None,
@@ -250,15 +254,12 @@ def inference_test_with_boosting(
     weights_paths: Sequence[str | Path] | None = None,
     frugality_report_json: str | Path | None = None,
     allow_network: bool = False,
+    load_dataset_fn: Any = None,
 ) -> tuple[list[dict[str, str]], dict[str, Any] | None]:
-    """Run offline boosted inference on a test CSV and optionally invoke ``measure_frugality.py``."""
+    """Run offline boosted inference on a local CSV or HF dataset split and optionally check frugality."""
     from fongbe.inference.runner import FongbeInferenceEngine
 
-    resolved_output = (
-        Path(output_csv)
-        if output_csv is not None
-        else Path(tempfile.gettempdir()) / f"fongbe_submission_{os.getpid()}.csv"
-    )
+    resolved_output = Path(output_csv) if output_csv is not None else Path("submission.csv")
     engine = FongbeInferenceEngine(
         model_dir=model_dir,
         lm_path=lm_path,
@@ -270,65 +271,94 @@ def inference_test_with_boosting(
         device=device,
         local_files_only=True,
     )
-    rows, _ = engine.transcribe_csv(
-        csv_path=csv_path,
-        root_dir=root_dir,
-        output_csv=resolved_output,
-        target_format=target_format,
-        limit=limit,
-    )
 
-    if not run_frugality_check:
-        return rows, None
+    temp_stage: tempfile.TemporaryDirectory | None = None
+    frugality_csv = csv_path
+    frugality_root = root_dir
+    try:
+        if csv_path is not None:
+            rows, _ = engine.transcribe_csv(
+                csv_path=csv_path,
+                root_dir=root_dir,
+                output_csv=resolved_output,
+                target_format=target_format,
+                limit=limit,
+            )
+        else:
+            staging_dir: str | None = None
+            if run_frugality_check:
+                temp_stage = tempfile.TemporaryDirectory(prefix="fongbe-hf-frugality-")
+                staging_dir = temp_stage.name
+                frugality_root = staging_dir
+                frugality_csv = str(Path(staging_dir) / "hf_frugality.csv")
 
-    if weights_paths is not None:
-        resolved_weights = [str(w) for w in weights_paths]
-    else:
-        resolved_weights = [str(model_dir)]
+            rows, _ = engine.transcribe_hf_dataset(
+                dataset_id=dataset_id,
+                dataset_config=dataset_config,
+                split=split,
+                output_csv=resolved_output,
+                streaming=streaming,
+                target_format=target_format,
+                limit=limit,
+                load_dataset_fn=load_dataset_fn,
+                staging_dir=staging_dir,
+            )
+
+        if not run_frugality_check:
+            return rows, None
+
+        assert frugality_csv is not None
+        if weights_paths is not None:
+            resolved_weights = [str(w) for w in weights_paths]
+        else:
+            resolved_weights = [str(model_dir)]
+            if lm_path is not None:
+                resolved_weights.append(str(lm_path))
+            if vad_onnx_path is not None:
+                resolved_weights.append(str(vad_onnx_path))
+
+        cmd_parts = [
+            shlex.quote(sys.executable),
+            "-m",
+            "fongbe.inference.cli",
+            "--model-dir",
+            shlex.quote(str(model_dir)),
+            "--csv",
+            "{csv}",
+            "--root",
+            "{root}",
+            "--output",
+            "{output}",
+            "--beam-size",
+            str(int(beam_size)),
+            "--lm-alpha",
+            str(float(lm_alpha)),
+            "--lm-beta",
+            str(float(lm_beta)),
+            "--target-format",
+            shlex.quote(target_format),
+            "--device",
+            shlex.quote(device or "cpu"),
+        ]
         if lm_path is not None:
-            resolved_weights.append(str(lm_path))
+            cmd_parts.extend(["--lm-path", shlex.quote(str(lm_path))])
+        if use_vad:
+            cmd_parts.append("--use-vad")
         if vad_onnx_path is not None:
-            resolved_weights.append(str(vad_onnx_path))
+            cmd_parts.extend(["--vad-onnx-path", shlex.quote(str(vad_onnx_path))])
 
-    cmd_parts = [
-        shlex.quote(sys.executable),
-        "-m",
-        "fongbe.inference.cli",
-        "--model-dir",
-        shlex.quote(str(model_dir)),
-        "--csv",
-        "{csv}",
-        "--root",
-        "{root}",
-        "--output",
-        "{output}",
-        "--beam-size",
-        str(int(beam_size)),
-        "--lm-alpha",
-        str(float(lm_alpha)),
-        "--lm-beta",
-        str(float(lm_beta)),
-        "--target-format",
-        shlex.quote(target_format),
-        "--device",
-        shlex.quote(device or "cpu"),
-    ]
-    if lm_path is not None:
-        cmd_parts.extend(["--lm-path", shlex.quote(str(lm_path))])
-    if use_vad:
-        cmd_parts.append("--use-vad")
-    if vad_onnx_path is not None:
-        cmd_parts.extend(["--vad-onnx-path", shlex.quote(str(vad_onnx_path))])
+        from fongbe.evaluation.profiler import run_official_frugality_check
 
-    from fongbe.evaluation.profiler import run_official_frugality_check
-
-    report = run_official_frugality_check(
-        weights_paths=resolved_weights,
-        command_template=" ".join(cmd_parts),
-        csv_path=csv_path,
-        root_dir=root_dir,
-        limit=limit,
-        report_json=frugality_report_json or "/tmp/frugality_report.json",
-        allow_network=allow_network,
-    )
-    return rows, report
+        report = run_official_frugality_check(
+            weights_paths=resolved_weights,
+            command_template=" ".join(cmd_parts),
+            csv_path=frugality_csv,
+            root_dir=frugality_root,
+            limit=limit,
+            report_json=frugality_report_json or "/tmp/frugality_report.json",
+            allow_network=allow_network,
+        )
+        return rows, report
+    finally:
+        if temp_stage is not None:
+            temp_stage.cleanup()
