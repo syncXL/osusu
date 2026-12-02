@@ -162,7 +162,7 @@ def main():
                                 "empty": sum(not sub.get(i, "").strip() for i in ids)}
         if "transcription" in rows[0]:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
-            from score import measure
+            from fongbe.utils.score import measure
             s = measure([(r["transcription"], sub.get(r["id"], "")) for r in rows])
             report["score"] = {k: s[k] for k in ("score", "TSER", "TER_conditional")}
 
