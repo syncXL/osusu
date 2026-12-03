@@ -299,6 +299,21 @@ def test_encoder_freeze_warmup_callback_and_nest_step():
     epoch_out = model.multi_validation_epoch_end([val_out])
     assert "val_loss" in epoch_out and "val_acc" in epoch_out
 
+    # Verify Trainer(fast_dev_run=True) runs training_step without duplicate train_loss logging errors
+    import lightning as L
+    from torch.utils.data import DataLoader
+
+    model.setup_optimization()
+    trainer = L.Trainer(
+        fast_dev_run=True,
+        accelerator="cpu",
+        devices=1,
+        logger=False,
+        enable_checkpointing=False,
+    )
+    trainer.fit(model, train_dataloaders=DataLoader([batch], batch_size=None))
+    assert trainer.global_step == 1
+
 
 def test_encoder_handoff_strips_checkpoint_wrapper_and_loads_from_ckpt_and_nemo(tmp_path):
     enc = nn.Sequential(nn.Linear(8, 8), nn.ReLU())

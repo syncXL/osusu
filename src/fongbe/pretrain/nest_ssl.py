@@ -316,7 +316,6 @@ class FongbeNESTModel(EncDecDenoiseMaskedTokenPredModel):
         self.log("train_loss", loss_value, prog_bar=True, on_step=True, on_epoch=False)
         tensorboard_logs: dict[str, Any] = {
             "global_step": self.trainer.global_step if self._trainer is not None else 0,
-            "train_loss": loss_value,
         }
         lr = self._current_lr()
         if lr is not None:
