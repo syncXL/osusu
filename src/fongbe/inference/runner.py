@@ -4,6 +4,7 @@ import csv
 import io
 import os
 from pathlib import Path
+import time
 from typing import Any, Callable
 import wave
 
@@ -173,6 +174,22 @@ class FongbeInferenceEngine:
         wav, sr = sf.read(str(audio_path), dtype="float32")
         return self.transcribe_waveform(np.asarray(wav, dtype=np.float32), sr=int(sr))
 
+    @staticmethod
+    def _infer_stream_total(stream: Any, split: str, limit: int | None) -> int | None:
+        if limit is not None:
+            return int(limit)
+        try:
+            return int(len(stream))
+        except Exception:
+            pass
+        info = getattr(stream, "info", None)
+        splits = getattr(info, "splits", None)
+        if isinstance(splits, dict) and split in splits:
+            num_ex = getattr(splits[split], "num_examples", None)
+            if num_ex is not None:
+                return int(num_ex)
+        return None
+
     def transcribe_csv(
         self,
         csv_path: str | Path,
@@ -182,9 +199,14 @@ class FongbeInferenceEngine:
         target_format: str = "diacritics",
         batch_size: int = 1,
         limit: int | None = None,
+        log_every: int = 100,
+        flush_every: int = 50,
+        show_progress: bool = True,
     ) -> tuple[list[dict[str, str]], dict[str, Any]]:
-        """Transcribe an input CSV (`id, audio_path`) and write formatted Zindi ``ID,Target`` output CSV."""
+        """Transcribe an input CSV (`id, audio_path`) incrementally and write Zindi ``ID,Target`` CSV."""
         del batch_size  # Utterance-by-utterance streaming keeps peak RSS minimal.
+        from tqdm.auto import tqdm
+
         src_csv = Path(csv_path)
         if not src_csv.is_file():
             raise FileNotFoundError(f"Input CSV not found: '{src_csv}'")
@@ -194,8 +216,10 @@ class FongbeInferenceEngine:
             raw_rows = list(csv.DictReader(f))
         if limit is not None:
             raw_rows = raw_rows[: int(limit)]
+        out_path = Path(output_csv)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         if not raw_rows:
-            summary = write_zindi_submission([], output_csv, expected_ids=[])
+            summary = write_zindi_submission([], out_path, expected_ids=[])
             return [], summary
 
         first_keys = set(raw_rows[0].keys())
@@ -205,23 +229,66 @@ class FongbeInferenceEngine:
                 f"Input CSV '{src_csv}' must contain 'id'/'ID' and 'audio_path', got {sorted(first_keys)}"
             )
 
-        expected_ids: list[str] = []
-        submission_pairs: list[tuple[str, str]] = []
+        total = len(raw_rows)
+        seen_ids: set[str] = set()
         formatted_rows: list[dict[str, str]] = []
+        empty_count = 0
+        audio_sec_total = 0.0
+        t0 = time.perf_counter()
 
-        for row in raw_rows:
-            row_id = str(row[id_key])
-            expected_ids.append(row_id)
+        pbar = tqdm(total=total, desc="Transcribing CSV", unit="clip", disable=not show_progress)
+        try:
+            with out_path.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["ID", "Target"])
 
-            rel_audio = Path(str(row["audio_path"]))
-            audio_file = rel_audio if rel_audio.is_absolute() else (root / rel_audio)
-            wav, sr = sf.read(str(audio_file), dtype="float32")
-            raw_pred = self.transcribe_waveform(np.asarray(wav, dtype=np.float32), sr=int(sr))
-            formatted = format_for_submission(raw_pred, target_format=target_format)
-            submission_pairs.append((row_id, formatted))
-            formatted_rows.append({"ID": row_id, "Target": formatted})
+                for idx, row in enumerate(raw_rows):
+                    row_id = _sanitize_cell(row[id_key])
+                    if not row_id:
+                        raise ValueError("Submission contains an empty row ID.")
+                    if row_id in seen_ids:
+                        raise ValueError(f"Duplicate ID detected in submission rows: {row_id!r}")
+                    seen_ids.add(row_id)
 
-        summary = write_zindi_submission(submission_pairs, output_csv, expected_ids=expected_ids)
+                    rel_audio = Path(str(row["audio_path"]))
+                    audio_file = rel_audio if rel_audio.is_absolute() else (root / rel_audio)
+                    wav, sr = sf.read(str(audio_file), dtype="float32")
+                    wav_arr = np.asarray(wav, dtype=np.float32)
+                    audio_sec_total += float(wav_arr.shape[0]) / max(1.0, float(sr))
+
+                    raw_pred = self.transcribe_waveform(wav_arr, sr=int(sr))
+                    formatted = _sanitize_cell(format_for_submission(raw_pred, target_format=target_format))
+                    if not formatted:
+                        empty_count += 1
+
+                    writer.writerow([row_id, formatted])
+                    formatted_rows.append({"ID": row_id, "Target": formatted})
+
+                    count = idx + 1
+                    if flush_every > 0 and count % int(flush_every) == 0:
+                        f.flush()
+
+                    elapsed = time.perf_counter() - t0
+                    rate = count / max(elapsed, 1e-9)
+                    avg_rtf = elapsed / max(audio_sec_total, 1e-9)
+                    pbar.update(1)
+                    pbar.set_postfix(clips_s=f"{rate:.2f}", avg_rtf=f"{avg_rtf:.3f}", refresh=False)
+
+                    if log_every > 0 and count % int(log_every) == 0:
+                        print(
+                            f"[{count}/{total}] elapsed={elapsed:.1f}s | avg_rtf={avg_rtf:.3f} | rate={rate:.2f} clips/s",
+                            flush=True,
+                        )
+
+                f.flush()
+        finally:
+            pbar.close()
+
+        summary = {
+            "num_rows": len(formatted_rows),
+            "empty_count": empty_count,
+            "output_csv": str(out_path),
+        }
         return formatted_rows, summary
 
     def _decode_hf_audio_payload(self, audio_obj: Any) -> tuple[np.ndarray, int]:
@@ -248,12 +315,16 @@ class FongbeInferenceEngine:
         limit: int | None = None,
         load_dataset_fn: Callable[..., Any] | None = None,
         staging_dir: str | Path | None = None,
+        log_every: int = 100,
+        flush_every: int = 50,
+        show_progress: bool = True,
     ) -> tuple[list[dict[str, str]], dict[str, Any]]:
         """Stream an HF dataset split with ``Audio(decode=False)`` and write UTF-8 Zindi CSV."""
         if not dataset_id:
             raise ValueError("dataset_id must be provided when csv_path is None.")
 
         import datasets
+        from tqdm.auto import tqdm
 
         ds_loader = load_dataset_fn or datasets.load_dataset
         if dataset_config is not None:
@@ -272,55 +343,83 @@ class FongbeInferenceEngine:
         if stage_root is not None:
             (stage_root / "wavs").mkdir(parents=True, exist_ok=True)
 
+        total = self._infer_stream_total(stream, split=split, limit=limit)
+        total_lbl = str(total) if total is not None else "?"
         seen_ids: set[str] = set()
         formatted_rows: list[dict[str, str]] = []
         empty_count = 0
+        audio_sec_total = 0.0
+        t0 = time.perf_counter()
 
-        with out_path.open("w", encoding="utf-8", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow(["ID", "Target"])
+        pbar = tqdm(
+            total=total,
+            desc=f"Transcribing {dataset_id}/{split}",
+            unit="clip",
+            disable=not show_progress,
+        )
+        try:
+            with out_path.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["ID", "Target"])
 
-            for idx, row in enumerate(stream):
-                if limit is not None and idx >= int(limit):
-                    break
+                for idx, row in enumerate(stream):
+                    if limit is not None and idx >= int(limit):
+                        break
 
-                raw_id = row.get("id") if "id" in row else row.get("ID")
-                row_id = _sanitize_cell(raw_id)
-                if not row_id:
-                    raise KeyError(f"HF dataset row at index {idx} is missing a non-empty 'id' field.")
-                if row_id in seen_ids:
-                    raise ValueError(f"Duplicate ID detected in HF dataset stream: {row_id!r}")
-                seen_ids.add(row_id)
+                    raw_id = row.get("id") if "id" in row else row.get("ID")
+                    row_id = _sanitize_cell(raw_id)
+                    if not row_id:
+                        raise KeyError(f"HF dataset row at index {idx} is missing a non-empty 'id' field.")
+                    if row_id in seen_ids:
+                        raise ValueError(f"Duplicate ID detected in HF dataset stream: {row_id!r}")
+                    seen_ids.add(row_id)
 
-                wav, sr = self._decode_hf_audio_payload(row["audio"])
-                raw_pred = self.transcribe_waveform(wav, sr=sr)
-                formatted = _sanitize_cell(format_for_submission(raw_pred, target_format=target_format))
-                if not formatted:
-                    empty_count += 1
+                    wav, sr = self._decode_hf_audio_payload(row["audio"])
+                    audio_sec_total += float(wav.shape[0]) / max(1.0, float(sr))
 
-                writer.writerow([row_id, formatted])
-                if (idx + 1) % 32 == 0:
-                    f.flush()
+                    raw_pred = self.transcribe_waveform(wav, sr=sr)
+                    formatted = _sanitize_cell(format_for_submission(raw_pred, target_format=target_format))
+                    if not formatted:
+                        empty_count += 1
 
-                formatted_rows.append({"ID": row_id, "Target": formatted})
+                    writer.writerow([row_id, formatted])
+                    formatted_rows.append({"ID": row_id, "Target": formatted})
 
-                if stage_root is not None:
-                    mono = wav.mean(axis=1) if wav.ndim > 1 else wav
-                    if sr != self.target_sr:
-                        mono = _resample_waveform(mono, sr, self.target_sr)
-                        save_sr = self.target_sr
-                    else:
-                        save_sr = sr
-                    rel_path = f"wavs/{idx:06d}.wav"
-                    pcm = np.clip(mono * 32767.0, -32768, 32767).astype("<i2")
-                    with wave.open(str(stage_root / rel_path), "wb") as wf:
-                        wf.setnchannels(1)
-                        wf.setsampwidth(2)
-                        wf.setframerate(int(save_sr))
-                        wf.writeframes(pcm.tobytes())
-                    staged_csv_rows.append((row_id, rel_path))
+                    count = idx + 1
+                    if flush_every > 0 and count % int(flush_every) == 0:
+                        f.flush()
 
-            f.flush()
+                    elapsed = time.perf_counter() - t0
+                    rate = count / max(elapsed, 1e-9)
+                    avg_rtf = elapsed / max(audio_sec_total, 1e-9)
+                    pbar.update(1)
+                    pbar.set_postfix(clips_s=f"{rate:.2f}", avg_rtf=f"{avg_rtf:.3f}", refresh=False)
+
+                    if log_every > 0 and count % int(log_every) == 0:
+                        print(
+                            f"[{count}/{total_lbl}] elapsed={elapsed:.1f}s | avg_rtf={avg_rtf:.3f} | rate={rate:.2f} clips/s",
+                            flush=True,
+                        )
+
+                    if stage_root is not None:
+                        mono = wav.mean(axis=1) if wav.ndim > 1 else wav
+                        if sr != self.target_sr:
+                            mono = _resample_waveform(mono, sr, self.target_sr)
+                            save_sr = self.target_sr
+                        else:
+                            save_sr = sr
+                        rel_path = f"wavs/{idx:06d}.wav"
+                        pcm = np.clip(mono * 32767.0, -32768, 32767).astype("<i2")
+                        with wave.open(str(stage_root / rel_path), "wb") as wf:
+                            wf.setnchannels(1)
+                            wf.setsampwidth(2)
+                            wf.setframerate(int(save_sr))
+                            wf.writeframes(pcm.tobytes())
+                        staged_csv_rows.append((row_id, rel_path))
+
+                f.flush()
+        finally:
+            pbar.close()
 
         if stage_root is not None:
             staged_csv = stage_root / "hf_frugality.csv"

@@ -158,9 +158,12 @@ def evaluate_and_log_metrics(
     device: str | None = None,
     local_files_only: bool = True,
     load_dataset_fn: Any = None,
+    log_every: int = 100,
+    show_progress: bool = True,
 ) -> dict[str, Any]:
     """Evaluate any model configuration (HF, TorchAO, or ONNX) on HF splits and log Zindi/RTF + TB + metrics.json."""
     import datasets
+    from tqdm.auto import tqdm
 
     from fongbe.dataprep.audio import decode_audio_sample
     from fongbe.dataprep.filter_uncertain import extract_transcript
@@ -197,16 +200,36 @@ def evaluate_and_log_metrics(
     preds: list[str] = []
     audio_samples_count = 0
 
+    total = engine._infer_stream_total(stream, split=split, limit=max_samples)
+    total_lbl = str(total) if total is not None else "?"
     t0 = time.perf_counter()
-    for idx, sample in enumerate(stream):
-        if max_samples is not None and idx >= int(max_samples):
-            break
-        ref = str(sample.get(target_key) if target_key in sample and sample[target_key] is not None else extract_transcript(sample))
-        wav, sr = decode_audio_sample(sample, target_sample_rate=engine.target_sr)
-        audio_samples_count += int(wav.shape[0])
-        pred = engine.transcribe_waveform(wav, sr=sr)
-        refs.append(ref)
-        preds.append(pred)
+    pbar = tqdm(total=total, desc=f"Evaluating {model_name}", unit="clip", disable=not show_progress)
+    try:
+        for idx, sample in enumerate(stream):
+            if max_samples is not None and idx >= int(max_samples):
+                break
+            ref = str(sample.get(target_key) if target_key in sample and sample[target_key] is not None else extract_transcript(sample))
+            wav, sr = decode_audio_sample(sample, target_sample_rate=engine.target_sr)
+            audio_samples_count += int(wav.shape[0])
+            pred = engine.transcribe_waveform(wav, sr=sr)
+            refs.append(ref)
+            preds.append(pred)
+
+            count = idx + 1
+            elapsed = time.perf_counter() - t0
+            rate = count / max(elapsed, 1e-9)
+            cur_audio_sec = audio_samples_count / max(1.0, float(engine.target_sr))
+            avg_rtf = elapsed / max(cur_audio_sec, 1e-9)
+            pbar.update(1)
+            pbar.set_postfix(clips_s=f"{rate:.2f}", avg_rtf=f"{avg_rtf:.3f}", refresh=False)
+
+            if log_every > 0 and count % int(log_every) == 0:
+                print(
+                    f"[{count}/{total_lbl}] elapsed={elapsed:.1f}s | avg_rtf={avg_rtf:.3f} | rate={rate:.2f} clips/s",
+                    flush=True,
+                )
+    finally:
+        pbar.close()
     elapsed_sec = time.perf_counter() - t0
 
     audio_sec = audio_samples_count / max(1.0, float(engine.target_sr))
@@ -266,11 +289,15 @@ def inference_test_with_boosting(
     allow_network: bool = False,
     local_files_only: bool = True,
     load_dataset_fn: Any = None,
+    log_every: int = 100,
+    flush_every: int = 50,
+    show_progress: bool = True,
 ) -> tuple[list[dict[str, str]], dict[str, Any] | None]:
     """Run offline boosted inference on a local CSV or HF dataset split and optionally check frugality."""
     from fongbe.inference.runner import FongbeInferenceEngine
 
     resolved_output = Path(output_csv) if output_csv is not None else Path("submission.csv")
+    resolved_output.parent.mkdir(parents=True, exist_ok=True)
     engine = FongbeInferenceEngine(
         model_dir=model_dir,
         subfolder=subfolder,
@@ -295,6 +322,9 @@ def inference_test_with_boosting(
                 output_csv=resolved_output,
                 target_format=target_format,
                 limit=limit,
+                log_every=log_every,
+                flush_every=flush_every,
+                show_progress=show_progress,
             )
         else:
             staging_dir: str | None = None
@@ -314,6 +344,9 @@ def inference_test_with_boosting(
                 limit=limit,
                 load_dataset_fn=load_dataset_fn,
                 staging_dir=staging_dir,
+                log_every=log_every,
+                flush_every=flush_every,
+                show_progress=show_progress,
             )
 
         if not run_frugality_check:

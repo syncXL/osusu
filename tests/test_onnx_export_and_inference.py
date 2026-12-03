@@ -156,7 +156,7 @@ assert not forbidden, f'Forbidden modules imported on ONNX path: {{forbidden}}'
     assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
 
 
-def test_inference_engine_autodetects_onnx_and_runs_methods_and_workflows(tmp_path):
+def test_inference_engine_autodetects_onnx_and_runs_methods_and_workflows(tmp_path, capsys):
     onnx_dir = _create_dummy_onnx_dir(tmp_path / "onnx_dir", num_vocab=16)
 
     wav_path = tmp_path / "wavs" / "clip1.wav"
@@ -207,28 +207,63 @@ def test_inference_engine_autodetects_onnx_and_runs_methods_and_workflows(tmp_pa
         )
         assert "un" in beam_engine.transcribe_waveform(np.zeros(4000, dtype=np.float32), sr=16000)
 
-        # Verify workflows.evaluate_and_log_metrics works on an ONNX directory
-        fake_val_rows = [{"audio": {"array": np.zeros(4000, dtype=np.float32), "sampling_rate": 16000}, "syllables": "un nɔ1"}]
+        # Verify workflows.evaluate_and_log_metrics works on an ONNX directory and emits periodic logs
+        fake_val_rows = [
+            {"audio": {"array": np.zeros(4000, dtype=np.float32), "sampling_rate": 16000}, "syllables": "un nɔ1"},
+            {"audio": {"array": np.zeros(4000, dtype=np.float32), "sampling_rate": 16000}, "syllables": "un nɔ1"},
+        ]
         metrics = workflows.evaluate_and_log_metrics(
             model_name="onnx_eval_test",
             model_source=onnx_dir,
-            max_samples=1,
+            max_samples=2,
             tb_log_dir=tmp_path / "tb_eval",
             push_metrics_json=False,
             load_dataset_fn=lambda *a, **k: fake_val_rows,
+            log_every=2,
         )
         assert metrics["zindi_w_wer"] == pytest.approx(0.0)
-        assert metrics["num_samples"] == 1.0
+        assert metrics["num_samples"] == 2.0
+        eval_out = capsys.readouterr().out
+        assert "[2/2]" in eval_out and "avg_rtf=" in eval_out and "clips/s" in eval_out
 
-        # Verify workflows.inference_test_with_boosting works on an ONNX directory (HF stream mode)
-        fake_hf = [{"id": "hf_1", "audio": {"array": np.zeros(4000, dtype=np.float32), "sampling_rate": 16000}}]
+        # Verify workflows.inference_test_with_boosting creates nested parents, logs periodically, and flushes
+        fake_hf = [
+            {"id": "hf_1", "audio": {"array": np.zeros(4000, dtype=np.float32), "sampling_rate": 16000}},
+            {"id": "hf_2", "audio": {"array": np.zeros(4000, dtype=np.float32), "sampling_rate": 16000}},
+        ]
+        nested_out = tmp_path / "nested" / "sub_dir" / "wf_onnx_hf.csv"
         hf_rows, _ = workflows.inference_test_with_boosting(
             model_dir=onnx_dir,
             csv_path=None,
-            output_csv=tmp_path / "wf_onnx_hf.csv",
+            output_csv=nested_out,
             load_dataset_fn=lambda *a, **k: fake_hf,
+            limit=2,
+            log_every=2,
+            flush_every=1,
         )
-        assert hf_rows == [{"ID": "hf_1", "Target": "un nɔ́"}]
+        assert hf_rows == [{"ID": "hf_1", "Target": "un nɔ́"}, {"ID": "hf_2", "Target": "un nɔ́"}]
+        assert nested_out.is_file()
+        inf_out = capsys.readouterr().out
+        assert "[2/2]" in inf_out and "avg_rtf=" in inf_out and "clips/s" in inf_out
+
+        # Verify partial progress is already flushed to disk if interrupted mid-stream
+        def _interrupting_stream(*_a, **_kw):
+            yield {"id": "part_1", "audio": {"array": np.zeros(4000, dtype=np.float32), "sampling_rate": 16000}}
+            raise RuntimeError("simulated interruption")
+
+        partial_out = tmp_path / "partial" / "sub.csv"
+        with pytest.raises(RuntimeError, match="simulated interruption"):
+            workflows.inference_test_with_boosting(
+                model_dir=onnx_dir,
+                csv_path=None,
+                output_csv=partial_out,
+                load_dataset_fn=_interrupting_stream,
+                flush_every=1,
+            )
+        assert partial_out.is_file()
+        with partial_out.open("r", encoding="utf-8", newline="") as pf:
+            saved_partial = list(csv.DictReader(pf))
+        assert saved_partial == [{"ID": "part_1", "Target": "un nɔ́"}]
 
 
 def test_export_and_quantize_onnx_bn_order_artifacts_and_cleanup(tmp_path, monkeypatch):
