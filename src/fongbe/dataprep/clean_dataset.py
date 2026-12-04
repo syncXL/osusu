@@ -14,6 +14,7 @@ from fongbe.dataprep.filter_uncertain import (
     extract_transcript,
     load_filtered_ids,
 )
+from fongbe.dataprep.outlier_filter import StreamingTokenRateFilter, is_uncertain_sample
 from fongbe.dataprep.text import encode_tones
 from fongbe.finetune.model import DynamicDurationBatchDataset
 
@@ -53,11 +54,17 @@ def build_clean_hf_stream(
             def _is_kept(sample: dict[str, Any]) -> bool:
                 try:
                     sid, _ = extract_sample_id(sample)
-                    return sid in kept_ids
+                    if sid in kept_ids:
+                        if isinstance(sample, dict):
+                            sample["_is_uncertain"] = True
+                        return True
+                    return False
                 except KeyError:
                     return False
 
             uncertain_ds = uncertain_ds.filter(_is_kept)
+            if hasattr(uncertain_ds, "map"):
+                uncertain_ds = uncertain_ds.map(lambda s: {**s, "_is_uncertain": True})
 
             total_est = CLEAN_SPLIT_NUM_EXAMPLES + len(kept_ids)
             probs = [
@@ -89,13 +96,27 @@ class CleanZindiNeMoDataset(IterableDataset):
         tokenizer: Any,
         *,
         sample_rate: int = 16000,
+        uncertain_outlier_sigma: float | None = 2.0,
+        outlier_calib_size: int = 512,
     ):
         super().__init__()
         self.dataset = dataset
         self.tokenizer = tokenizer
         self.sample_rate = int(sample_rate)
+        self.uncertain_outlier_sigma = uncertain_outlier_sigma
+        self.outlier_calib_size = int(outlier_calib_size)
         tok_pad = getattr(tokenizer, "pad_id", 0)
         self.pad_id = int(tok_pad) if tok_pad is not None and int(tok_pad) >= 0 else 0
+        self._uncertain_filter = (
+            StreamingTokenRateFilter(
+                sigma=float(uncertain_outlier_sigma),
+                calib_size=self.outlier_calib_size,
+                sample_rate=self.sample_rate,
+                label="Train_uncertain",
+            )
+            if uncertain_outlier_sigma is not None and float(uncertain_outlier_sigma) > 0
+            else None
+        )
 
     def state_dict(self) -> dict[str, Any]:
         if hasattr(self.dataset, "state_dict"):
@@ -126,6 +147,8 @@ class CleanZindiNeMoDataset(IterableDataset):
         for sample in self.dataset:
             try:
                 raw_text = extract_transcript(sample)
+                if "\ufffd" in raw_text:
+                    continue
                 encoded_text = encode_tones(raw_text)
                 if not encoded_text:
                     continue
@@ -140,12 +163,19 @@ class CleanZindiNeMoDataset(IterableDataset):
 
             audio_t = torch.as_tensor(wav, dtype=torch.float32)
             tok_t = torch.as_tensor(token_ids, dtype=torch.long)
-            yield {
+            emitted = {
                 "audio_signal": audio_t,
                 "a_sig_length": torch.tensor(audio_t.shape[0], dtype=torch.long),
                 "transcripts": tok_t,
                 "transcript_length": torch.tensor(tok_t.shape[0], dtype=torch.long),
             }
+            if self._uncertain_filter is not None and is_uncertain_sample(sample) is True:
+                yield from self._uncertain_filter.push(emitted)
+            else:
+                yield emitted
+
+        if self._uncertain_filter is not None:
+            yield from self._uncertain_filter.flush()
 
 
 def create_clean_train_dataloader(
@@ -164,6 +194,8 @@ def create_clean_train_dataloader(
     rank: int = 0,
     world_size: int = 1,
     cycle: bool = True,
+    uncertain_outlier_sigma: float | None = 2.0,
+    outlier_calib_size: int = 512,
     load_dataset_fn: Callable[..., Any] = load_dataset,
 ) -> DataLoader:
     """Create a Kaggle-safe dynamic-duration training ``DataLoader`` on clean Zindi data."""
@@ -176,7 +208,13 @@ def create_clean_train_dataloader(
         world_size=world_size,
         load_dataset_fn=load_dataset_fn,
     )
-    clean_ds = CleanZindiNeMoDataset(hf_stream, tokenizer=tokenizer, sample_rate=sample_rate)
+    clean_ds = CleanZindiNeMoDataset(
+        hf_stream,
+        tokenizer=tokenizer,
+        sample_rate=sample_rate,
+        uncertain_outlier_sigma=uncertain_outlier_sigma,
+        outlier_calib_size=outlier_calib_size,
+    )
     dynamic_ds = DynamicDurationBatchDataset(
         dataset=clean_ds,
         max_batch_duration=float(max_batch_duration),

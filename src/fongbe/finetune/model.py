@@ -11,6 +11,8 @@ import soundfile as sf
 import torch
 from omegaconf import open_dict
 from torch.utils.data import DataLoader, IterableDataset
+
+from fongbe.dataprep.outlier_filter import StreamingTokenRateFilter
 from nemo.collections.asr.data.huggingface import hf_audio_to_text
 from nemo.collections.asr.losses.rnnt import RNNTLoss
 from nemo.collections.asr.models import ASRModel
@@ -58,6 +60,10 @@ class DynamicDurationBatchDataset(IterableDataset):
         max_duration: float | None = None,
         collate_fn=None,
         cycle: bool = False,
+        outlier_sigma: float | None = None,
+        outlier_calib_size: int = 512,
+        outlier_mean: float | None = None,
+        outlier_std: float | None = None,
     ):
         super().__init__()
         self.dataset = dataset
@@ -69,6 +75,20 @@ class DynamicDurationBatchDataset(IterableDataset):
         self.max_duration = max_duration
         self.collate_fn = collate_fn if collate_fn is not None else getattr(dataset, "collate_fn", None)
         self.cycle = bool(cycle)
+        self.outlier_sigma = float(outlier_sigma) if outlier_sigma is not None and float(outlier_sigma) > 0 else None
+        self.outlier_calib_size = max(2, int(outlier_calib_size))
+        self._outlier_filter = (
+            StreamingTokenRateFilter(
+                sigma=self.outlier_sigma,
+                calib_size=self.outlier_calib_size,
+                sample_rate=self.sample_rate,
+                mean=outlier_mean,
+                std=outlier_std,
+                label="stage1_stream",
+            )
+            if self.outlier_sigma is not None
+            else None
+        )
         self._pass = 0
 
     def _duration_sec(self, sample: Any) -> float:
@@ -109,11 +129,21 @@ class DynamicDurationBatchDataset(IterableDataset):
                     continue
                 if self.max_duration is not None and dur > self.max_duration:
                     continue
-                yielded_any = True
-                buf.append((dur, sample))
-                if len(buf) >= self.sort_buffer_size:
-                    yield from self._emit_sorted_batches(buf)
-                    buf.clear()
+                if self._outlier_filter is not None:
+                    kept_items = self._outlier_filter.push(sample)
+                else:
+                    kept_items = [sample]
+                for kept in kept_items:
+                    kept_dur = self._duration_sec(kept) if kept is not sample else dur
+                    yielded_any = True
+                    buf.append((kept_dur, kept))
+                    if len(buf) >= self.sort_buffer_size:
+                        yield from self._emit_sorted_batches(buf)
+                        buf.clear()
+            if self._outlier_filter is not None:
+                for kept in self._outlier_filter.flush():
+                    yielded_any = True
+                    buf.append((self._duration_sec(kept), kept))
             if buf:
                 yield from self._emit_sorted_batches(buf)
 
@@ -346,6 +376,8 @@ def setup_model_for_training(
     init_from_ckpt: str | None = None,
     clean: bool = False,
     filtered_ids_jsonl: str | None = None,
+    outlier_sigma: float | None = None,
+    outlier_calib_size: int = 512,
 ):
     cfg = model_utils.convert_model_config_to_dict_config(config)
     model_source = cfg.get("init_from_nemo_model") or cfg.get("init_from_pretrained_model")
@@ -427,6 +459,9 @@ def setup_model_for_training(
             cycle=True,
         )
     else:
+        resolved_sigma = outlier_sigma if outlier_sigma is not None else cfg.get("outlier_sigma", None)
+        if resolved_sigma is not None and float(resolved_sigma) <= 0:
+            resolved_sigma = None
         asr_model.setup_training_data(cfg.model.train_ds)
         batch_duration = cfg.model.train_ds.get("batch_duration")
         if batch_duration is not None and asr_model._train_dl is not None:
@@ -442,6 +477,8 @@ def setup_model_for_training(
                 max_duration=cfg.model.train_ds.get("max_duration"),
                 collate_fn=collate_fn,
                 cycle=True,
+                outlier_sigma=resolved_sigma,
+                outlier_calib_size=outlier_calib_size,
             )
             asr_model._train_dl = DataLoader(
                 dynamic_ds,

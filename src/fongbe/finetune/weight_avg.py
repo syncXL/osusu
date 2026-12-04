@@ -101,6 +101,98 @@ def interpolate_state_dicts(
     return merged
 
 
+def average_checkpoint_list(
+    ckpt_paths: Sequence[str | Path],
+    weights: Sequence[float] | None = None,
+    *,
+    base_model: str = "nvidia/parakeet-tdt-0.6b-v3",
+    tokenizer_dir: str | None = None,
+    output_nemo_path: str | Path | None = None,
+    recalibrate_bn: bool = True,
+    bn_calib_samples: int = 100,
+    dataset_id: str = "nolimitsxl/osusu",
+    dataset_config: str = "zindi_fon",
+    calib_split: str = "train",
+    sample_rate: int = 16000,
+    batch_size: int = 4,
+    device: str | None = None,
+    calib_audio_samples: Sequence[np.ndarray] | None = None,
+    asr_model: Any | None = None,
+) -> tuple[Any, str | None]:
+    """Average weights across ``K`` checkpoints (``save_weights_only=True`` or ``.nemo``) and recalibrate BN."""
+    paths = [Path(p) for p in ckpt_paths]
+    if not paths:
+        raise ValueError("ckpt_paths must contain at least one checkpoint path.")
+
+    if weights is None:
+        norm_weights = [1.0 / len(paths)] * len(paths)
+    else:
+        if len(weights) != len(paths):
+            raise ValueError(f"weights length ({len(weights)}) must match ckpt_paths ({len(paths)}).")
+        total_w = float(sum(weights))
+        if total_w <= 0.0:
+            raise ValueError("Sum of checkpoint averaging weights must be > 0.")
+        norm_weights = [float(w) / total_w for w in weights]
+
+    state_dicts = [load_ckpt_state_dict(p) for p in paths]
+    if asr_model is None:
+        asr_model = _build_skeleton_for_averaging(
+            paths[0],
+            paths[-1],
+            base_model=base_model,
+            tokenizer_dir=tokenizer_dir,
+        )
+
+    target_sd = asr_model.state_dict()
+    merged: dict[str, torch.Tensor] = {}
+    for key, target_tensor in target_sd.items():
+        present = [(w, sd[key]) for w, sd in zip(norm_weights, state_dicts) if key in sd]
+        if not present:
+            merged[key] = target_tensor.detach().clone()
+            continue
+        if not target_tensor.is_floating_point() or key.endswith("num_batches_tracked"):
+            merged[key] = present[-1][1].detach().to(device="cpu", dtype=target_tensor.dtype).clone()
+            continue
+        present_total = sum(w for w, _ in present)
+        acc = torch.zeros_like(target_tensor, device="cpu", dtype=torch.float32)
+        for w, t in present:
+            acc.add_(t.detach().to(device="cpu", dtype=torch.float32), alpha=(w / present_total))
+        merged[key] = acc.to(dtype=target_tensor.dtype).contiguous()
+
+    asr_model.load_state_dict(merged, strict=True)
+    _set_joint_fused_batch_size(asr_model, 1)
+
+    if recalibrate_bn:
+        if calib_audio_samples is not None:
+            calib_wavs = [np.asarray(w, dtype=np.float32) for w in calib_audio_samples]
+        else:
+            ds = load_dataset(dataset_id, dataset_config, split=calib_split, streaming=True)
+            ds = ds.cast_column("audio", Audio(decode=False))
+            calib_wavs = []
+            for sample in ds:
+                try:
+                    wav, _ = decode_audio_sample(sample, target_sample_rate=sample_rate)
+                except Exception:
+                    continue
+                if wav.size == 0:
+                    continue
+                calib_wavs.append(wav)
+                if len(calib_wavs) >= int(bn_calib_samples):
+                    break
+        recalibrate_batch_norm(asr_model, calib_wavs, batch_size=batch_size, device=device)
+    else:
+        asr_model.eval()
+
+    saved_path: str | None = None
+    if output_nemo_path is not None:
+        out_p = Path(output_nemo_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        asr_model.save_to(str(out_p))
+        saved_path = str(out_p)
+
+    return asr_model, saved_path
+
+
 def _build_skeleton_for_averaging(
     ckpt_a: str | Path,
     ckpt_b: str | Path,

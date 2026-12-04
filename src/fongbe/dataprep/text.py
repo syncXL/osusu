@@ -9,6 +9,7 @@ converted into NFD combining tone marks before digits are stripped by ``tonal_ta
 from __future__ import annotations
 
 import collections
+import math
 import re
 import unicodedata
 from typing import Any, Sequence
@@ -125,12 +126,30 @@ def digit_sequence(t: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFD", t or "") if c in DIGITS)
 
 
-def restore_tones(text: str) -> str:
+def _coerce_text(text: Any) -> str:
+    if text is None:
+        return ""
+    if isinstance(text, str):
+        return text
+    try:
+        if math.isnan(text):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    if type(text).__name__ == "NAType":
+        return ""
+    return str(text)
+
+
+def restore_tones(text: Any) -> str:
     """Convert syllable-trailing tone digits (``1``–``5``) into Unicode diacritics (NFC).
 
     Leaves pure numeric tokens (such as ``2026``) untouched, while attaching ``1``–``5``
     to the most recent vowel (or syllabic consonant) in the current syllable.
     """
+    cleaned = _coerce_text(text)
+    if not cleaned:
+        return ""
 
     def restore_token(match: re.Match[str]) -> str:
         restored: list[str] = []
@@ -166,7 +185,7 @@ def restore_tones(text: str) -> str:
 
         return unicodedata.normalize("NFC", "".join(restored))
 
-    return re.sub(r"\S+", restore_token, text or "")
+    return re.sub(r"\S+", restore_token, cleaned)
 
 
 # Backward-compatible alias (deduplicated from utils/text_tools.py).

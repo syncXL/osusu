@@ -15,10 +15,15 @@ def load_fongbe_cfg(
     smoke_test: bool = False,
     encoder_lr: float | None = None,
     warmup_steps: int | None = None,
+    min_lr: float | None = None,
     clean: bool = False,
     filtered_ids_jsonl: str | None = None,
     max_epochs: int | None = None,
     steps_per_epoch: int | None = None,
+    save_top_k: int = 3,
+    save_weights_only: bool = True,
+    save_last: bool = True,
+    outlier_sigma: float | None = None,
 ):
     repo_root = Path(__file__).parents[3].resolve()
     default_tok = (
@@ -124,6 +129,8 @@ def load_fongbe_cfg(
     if warmup_steps is not None:
         config.model.optim.sched.warmup_steps = int(warmup_steps)
         config.model.optim.sched.warmup_ratio = None
+    if min_lr is not None:
+        config.model.optim.sched.min_lr = float(min_lr)
 
     resolved_steps_per_epoch = config.trainer.max_steps // max(1, config.trainer.max_epochs)
     config.trainer.limit_train_batches = (
@@ -138,8 +145,26 @@ def load_fongbe_cfg(
     config.exp_manager.exp_dir = None
     config.exp_manager.explicit_log_dir = exp_dir
 
-    config.exp_manager.checkpoint_callback_params.save_top_k = 1
-    config.exp_manager.checkpoint_callback_params.save_last = True
+    # Top-K checkpoints use save_weights_only=True (~2.4 GB each vs ~7.4 GB with optimizer states).
+    # When save_weights_only=True, save_last=True is handled by a dedicated full last.ckpt callback
+    # in train_fongbe() so only 1 full checkpoint is kept on disk at a time.
+    config.exp_manager.checkpoint_callback_params.save_top_k = int(save_top_k)
+    config.exp_manager.checkpoint_callback_params.save_weights_only = bool(save_weights_only)
+    config.exp_manager.checkpoint_callback_params.save_last = (
+        False if bool(save_weights_only) else bool(save_last)
+    )
+
+    resolved_outlier_sigma = (
+        outlier_sigma
+        if outlier_sigma is not None
+        else (3.0 if (stage == "stage1" and not clean) else None)
+    )
+    with open_dict(config):
+        config.outlier_sigma = (
+            float(resolved_outlier_sigma)
+            if resolved_outlier_sigma is not None and float(resolved_outlier_sigma) > 0
+            else None
+        )
 
     if model_name:
         config.init_from_pretrained_model = model_name

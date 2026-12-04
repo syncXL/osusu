@@ -12,6 +12,7 @@ from fongbe.finetune.train_fongbe import (
     train_fongbe,
 )
 from fongbe.finetune.weight_avg import (
+    average_checkpoint_list,
     average_checkpoints,
     recalibrate_batch_norm,
     sweep_weight_average,
@@ -19,6 +20,7 @@ from fongbe.finetune.weight_avg import (
 
 __all__ = [
     "DynamicDurationBatchDataset",
+    "average_checkpoint_list",
     "average_checkpoints",
     "enable_gradient_checkpointing",
     "extract_encoder_state_dict",

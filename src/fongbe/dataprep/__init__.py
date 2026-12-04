@@ -20,7 +20,9 @@ from fongbe.dataprep.text import (
 
 __all__ = [
     "CleanZindiNeMoDataset",
+    "StreamingTokenRateFilter",
     "build_clean_hf_stream",
+    "compute_tokens_per_sec",
     "create_clean_train_dataloader",
     "decode_audio_sample",
     "desyllabify",
@@ -28,6 +30,7 @@ __all__ = [
     "encode_tones",
     "eval_space",
     "eval_space_tonal",
+    "filter_token_duration_outliers",
     "filter_uncertain_split",
     "format_for_submission",
     "load_filtered_ids",
@@ -53,4 +56,8 @@ def __getattr__(name: str):
         from fongbe.dataprep import filter_uncertain
 
         return getattr(filter_uncertain, name)
+    if name in {"StreamingTokenRateFilter", "compute_tokens_per_sec", "filter_token_duration_outliers"}:
+        from fongbe.dataprep import outlier_filter
+
+        return getattr(outlier_filter, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

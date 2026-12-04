@@ -439,3 +439,113 @@ def test_inference_test_with_boosting_hf_streaming_no_csv(tmp_path):
     assert frug_report["peak_memory_bytes"] > 0
     assert frug_report["RTF"] is not None
     assert frug_json.is_file()
+
+
+def test_utils_syllabify_and_workflow_syllabifies_and_cleans_nan(tmp_path):
+    import re
+    import unicodedata
+    import pandas as pd
+
+    from fongbe.utils.normalize import syllabify as norm_syllabify
+    from fongbe.utils.score import TONE_DIGITS, syllables as score_syllables, syllabify as score_syllabify
+
+    def starter_notebook_syllabify(text: str) -> str:
+        if text is None or (isinstance(text, float) and text != text):
+            return ""
+        return " ".join(
+            unicodedata.normalize("NFC", base) + "".join(TONE_DIGITS[t] for t in tone)
+            for base, tone in score_syllables(str(text))
+        )
+
+    samples = [
+        "Un nɔ́ ɖu nǔ",
+        "vǐ lɛ́ɛ yí wǎn ná bó ná nɔ́ xo ballon ɖo kɔ́xo jí ɖo gbadanu lɛ́ɛ",
+        "ɖ'é wá 21 kpó, Afi !",
+        "Mɛ̌ ɔ́ ń mǐ nɔ̀ gbɛ̂ nū",
+        "",
+        None,
+        float("nan"),
+    ]
+    assert score_syllabify is norm_syllabify
+    for sample in samples:
+        got = norm_syllabify(sample)
+        expected = starter_notebook_syllabify(sample)
+        assert got == expected
+        assert re.fullmatch(r"[a-zɔɖɛ1-5 ]*", got)
+
+    raw_predictions = [
+        {"ID": "test_000001", "Target": "vǐ lɛ́ɛ yí wǎn ná bó ná nɔ́ xo ballon!"},
+        {"ID": "test_000002", "Target": None},
+        {"ID": "test_000003", "Target": float("nan")},
+        {"ID": "test_000004", "Target": "ɖ'é wá 21 kpó"},
+    ]
+
+    class _MockEngine:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def transcribe_hf_dataset(self, **kwargs):
+            # Intentionally bypass postprocess_fn to exercise workflows.py cleanup fallback,
+            # while also verifying Target strings are cleaned and syllabified before saving.
+            return [dict(r) for r in raw_predictions], {"num_rows": len(raw_predictions), "empty_count": 2}
+
+    out_csv = tmp_path / "zindi_submission.csv"
+    with patch("fongbe.inference.runner.FongbeInferenceEngine", _MockEngine):
+        rows, rep = workflows.inference_test_with_boosting(
+            model_dir=tmp_path / "unused_model",
+            csv_path=None,
+            output_csv=out_csv,
+            run_frugality_check=False,
+        )
+
+    assert rep is None
+    assert out_csv.is_file()
+    expected_targets = [
+        starter_notebook_syllabify(r["Target"]) if r["Target"] is not None else ""
+        for r in raw_predictions
+    ]
+    assert [r["Target"] for r in rows] == expected_targets
+
+    sub_df = pd.read_csv(out_csv, keep_default_na=False)
+    assert list(sub_df.columns) == ["ID", "Target"]
+    assert not sub_df["Target"].isna().any()
+    assert sub_df["Target"].tolist() == expected_targets
+    assert all(re.fullmatch(r"[a-zɔɖɛ1-5 ]*", t) for t in sub_df["Target"])
+
+    # Also test end-to-end tiny Parakeet CSV inference default syllabify_output=True
+    model, proc, _ = _make_tiny_parakeet_v512()
+    model_dir = tmp_path / "tiny_hf_parakeet"
+    model.save_pretrained(model_dir)
+    proc.save_pretrained(model_dir)
+    wav_path = tmp_path / "clip.wav"
+    _write_pcm16_wav(wav_path, np.zeros(3200, dtype=np.float32), sr=16000)
+    test_csv = tmp_path / "Test.csv"
+    with test_csv.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "audio_path"])
+        w.writerow(["utt_1", "clip.wav"])
+
+    diac_csv = tmp_path / "sub_diac.csv"
+    syl_csv = tmp_path / "sub_syl.csv"
+    diac_rows, _ = workflows.inference_test_with_boosting(
+        model_dir=model_dir,
+        csv_path=test_csv,
+        root_dir=tmp_path,
+        output_csv=diac_csv,
+        device="cpu",
+        syllabify_output=False,
+        show_progress=False,
+    )
+    syl_rows, _ = workflows.inference_test_with_boosting(
+        model_dir=model_dir,
+        csv_path=test_csv,
+        root_dir=tmp_path,
+        output_csv=syl_csv,
+        device="cpu",
+        syllabify_output=True,
+        show_progress=False,
+    )
+    assert syl_rows[0]["Target"] == starter_notebook_syllabify(diac_rows[0]["Target"])
+    syl_df = pd.read_csv(syl_csv, keep_default_na=False)
+    assert not syl_df["Target"].isna().any()
+    assert syl_df["Target"].tolist() == [starter_notebook_syllabify(diac_rows[0]["Target"])]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import os
 from pathlib import Path
 import shlex
@@ -281,6 +282,7 @@ def inference_test_with_boosting(
     lm_alpha: float = 0.3,
     lm_beta: float = 0.0,
     target_format: str = "diacritics",
+    syllabify_output: bool = True,
     device: str | None = None,
     limit: int | None = None,
     run_frugality_check: bool = False,
@@ -295,6 +297,8 @@ def inference_test_with_boosting(
 ) -> tuple[list[dict[str, str]], dict[str, Any] | None]:
     """Run offline boosted inference on a local CSV or HF dataset split and optionally check frugality."""
     from fongbe.inference.runner import FongbeInferenceEngine
+    from fongbe.inference.submission import _sanitize_cell, write_zindi_submission
+    from fongbe.utils.normalize import syllabify
 
     resolved_output = Path(output_csv) if output_csv is not None else Path("submission.csv")
     resolved_output.parent.mkdir(parents=True, exist_ok=True)
@@ -311,21 +315,42 @@ def inference_test_with_boosting(
         local_files_only=local_files_only,
     )
 
+    runner_target_format = "diacritics" if (syllabify_output and target_format == "syllables") else target_format
+    postprocess_invoked = False
+
+    def _postprocess_target(value: Any) -> str:
+        nonlocal postprocess_invoked
+        postprocess_invoked = True
+        cleaned = _sanitize_cell(value)
+        return _sanitize_cell(syllabify(cleaned)) if syllabify_output else cleaned
+
+    def _supports_postprocess_fn(fn: Any) -> bool:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return "postprocess_fn" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
     temp_stage: tempfile.TemporaryDirectory | None = None
     frugality_csv = csv_path
     frugality_root = root_dir
     try:
         if csv_path is not None:
-            rows, _ = engine.transcribe_csv(
-                csv_path=csv_path,
-                root_dir=root_dir,
-                output_csv=resolved_output,
-                target_format=target_format,
-                limit=limit,
-                log_every=log_every,
-                flush_every=flush_every,
-                show_progress=show_progress,
-            )
+            csv_kwargs: dict[str, Any] = {
+                "csv_path": csv_path,
+                "root_dir": root_dir,
+                "output_csv": resolved_output,
+                "target_format": runner_target_format,
+                "limit": limit,
+                "log_every": log_every,
+                "flush_every": flush_every,
+                "show_progress": show_progress,
+            }
+            if _supports_postprocess_fn(engine.transcribe_csv):
+                csv_kwargs["postprocess_fn"] = _postprocess_target
+            rows, _ = engine.transcribe_csv(**csv_kwargs)
         else:
             staging_dir: str | None = None
             if run_frugality_check:
@@ -334,20 +359,42 @@ def inference_test_with_boosting(
                 frugality_root = staging_dir
                 frugality_csv = str(Path(staging_dir) / "hf_frugality.csv")
 
-            rows, _ = engine.transcribe_hf_dataset(
-                dataset_id=dataset_id,
-                dataset_config=dataset_config,
-                split=split,
-                output_csv=resolved_output,
-                streaming=streaming,
-                target_format=target_format,
-                limit=limit,
-                load_dataset_fn=load_dataset_fn,
-                staging_dir=staging_dir,
-                log_every=log_every,
-                flush_every=flush_every,
-                show_progress=show_progress,
-            )
+            hf_kwargs: dict[str, Any] = {
+                "dataset_id": dataset_id,
+                "dataset_config": dataset_config,
+                "split": split,
+                "output_csv": resolved_output,
+                "streaming": streaming,
+                "target_format": runner_target_format,
+                "limit": limit,
+                "load_dataset_fn": load_dataset_fn,
+                "staging_dir": staging_dir,
+                "log_every": log_every,
+                "flush_every": flush_every,
+                "show_progress": show_progress,
+            }
+            if _supports_postprocess_fn(engine.transcribe_hf_dataset):
+                hf_kwargs["postprocess_fn"] = _postprocess_target
+            rows, _ = engine.transcribe_hf_dataset(**hf_kwargs)
+
+        if not postprocess_invoked or not resolved_output.is_file():
+            cleaned_rows: list[dict[str, str]] = []
+            changed = False
+            for row in rows:
+                row_id = _sanitize_cell(row.get("ID"))
+                raw_target = row.get("Target")
+                clean_target = _sanitize_cell(raw_target)
+                if syllabify_output:
+                    clean_target = _sanitize_cell(syllabify(clean_target))
+                if raw_target != clean_target or row.get("ID") != row_id:
+                    changed = True
+                cleaned_rows.append({"ID": row_id, "Target": clean_target})
+            rows = cleaned_rows
+            if changed or not resolved_output.is_file():
+                write_zindi_submission(
+                    [(r["ID"], r["Target"]) for r in rows],
+                    resolved_output,
+                )
 
         if not run_frugality_check:
             return rows, None

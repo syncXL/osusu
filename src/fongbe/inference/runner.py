@@ -202,6 +202,7 @@ class FongbeInferenceEngine:
         log_every: int = 100,
         flush_every: int = 50,
         show_progress: bool = True,
+        postprocess_fn: Callable[[Any], Any] | None = None,
     ) -> tuple[list[dict[str, str]], dict[str, Any]]:
         """Transcribe an input CSV (`id, audio_path`) incrementally and write Zindi ``ID,Target`` CSV."""
         del batch_size  # Utterance-by-utterance streaming keeps peak RSS minimal.
@@ -256,8 +257,11 @@ class FongbeInferenceEngine:
                     wav_arr = np.asarray(wav, dtype=np.float32)
                     audio_sec_total += float(wav_arr.shape[0]) / max(1.0, float(sr))
 
-                    raw_pred = self.transcribe_waveform(wav_arr, sr=int(sr))
-                    formatted = _sanitize_cell(format_for_submission(raw_pred, target_format=target_format))
+                    raw_pred = _sanitize_cell(self.transcribe_waveform(wav_arr, sr=int(sr)))
+                    formatted = format_for_submission(raw_pred, target_format=target_format)
+                    if postprocess_fn is not None:
+                        formatted = postprocess_fn(formatted)
+                    formatted = _sanitize_cell(formatted)
                     if not formatted:
                         empty_count += 1
 
@@ -318,6 +322,7 @@ class FongbeInferenceEngine:
         log_every: int = 100,
         flush_every: int = 50,
         show_progress: bool = True,
+        postprocess_fn: Callable[[Any], Any] | None = None,
     ) -> tuple[list[dict[str, str]], dict[str, Any]]:
         """Stream an HF dataset split with ``Audio(decode=False)`` and write UTF-8 Zindi CSV."""
         if not dataset_id:
@@ -377,8 +382,11 @@ class FongbeInferenceEngine:
                     wav, sr = self._decode_hf_audio_payload(row["audio"])
                     audio_sec_total += float(wav.shape[0]) / max(1.0, float(sr))
 
-                    raw_pred = self.transcribe_waveform(wav, sr=sr)
-                    formatted = _sanitize_cell(format_for_submission(raw_pred, target_format=target_format))
+                    raw_pred = _sanitize_cell(self.transcribe_waveform(wav, sr=sr))
+                    formatted = format_for_submission(raw_pred, target_format=target_format)
+                    if postprocess_fn is not None:
+                        formatted = postprocess_fn(formatted)
+                    formatted = _sanitize_cell(formatted)
                     if not formatted:
                         empty_count += 1
 

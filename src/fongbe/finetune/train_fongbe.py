@@ -1,11 +1,13 @@
 import datetime
 import os
+from pathlib import Path
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import hydra
 from omegaconf import OmegaConf
 from lightning.pytorch import Trainer
+from lightning.pytorch.callbacks import ModelCheckpoint
 from nemo.utils.exp_manager import exp_manager
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     CheckpointImpl,
@@ -41,6 +43,14 @@ def resolve_head_lr(
     return 5e-4 if stage == "stage1" else None
 
 
+def _resolve_checkpoint_dirpath(trainer: Trainer, exp_dir: str) -> str:
+    for cb in getattr(trainer, "callbacks", []) or []:
+        dirpath = getattr(cb, "dirpath", None)
+        if dirpath:
+            return str(dirpath)
+    return str(Path(exp_dir) / "checkpoints")
+
+
 def train_fongbe(
     model_name: str,
     exp_dir: str,
@@ -56,6 +66,13 @@ def train_fongbe(
     encoder_lr: float | None = None,
     head_lr: float | None = None,
     warmup_steps: int | None = None,
+    min_lr: float | None = None,
+    freeze_encoder_steps: int = 0,
+    save_top_k: int = 3,
+    save_weights_only: bool = True,
+    save_last: bool = True,
+    outlier_sigma: float | None = None,
+    outlier_calib_size: int = 512,
     init_encoder_from: str | None = None,
     clean: bool = False,
     filtered_ids_jsonl: str | None = None,
@@ -72,7 +89,14 @@ def train_fongbe(
         "smoke_test": smoke_test,
         "encoder_lr": encoder_lr,
         "warmup_steps": warmup_steps,
+        "save_top_k": save_top_k,
+        "save_weights_only": save_weights_only,
+        "save_last": save_last,
     }
+    if min_lr is not None:
+        cfg_kwargs["min_lr"] = min_lr
+    if outlier_sigma is not None:
+        cfg_kwargs["outlier_sigma"] = outlier_sigma
     if clean:
         cfg_kwargs["clean"] = True
     if filtered_ids_jsonl is not None:
@@ -89,15 +113,37 @@ def train_fongbe(
             f"{run_name}--{{val_wer:.4f}}-{{step}}"
         )
     trainer_kwargs = OmegaConf.to_container(config.trainer, resolve=True)
+    freeze_steps = max(0, int(freeze_encoder_steps))
     if isinstance(trainer_kwargs.get("strategy"), dict):
+        strategy_kwargs = {"timeout": datetime.timedelta(minutes=20)}
+        if freeze_steps > 0:
+            strategy_kwargs["find_unused_parameters"] = True
         trainer_kwargs["strategy"] = hydra.utils.instantiate(
             config.trainer.strategy,
-            timeout=datetime.timedelta(minutes=20),
+            **strategy_kwargs,
         )
 
     callbacks = [f_call.HFStreamCheckpointCallback()]
+    if freeze_steps > 0:
+        callbacks.append(f_call.EncoderFreezeWarmupCallback(freeze_steps=freeze_steps))
     trainer = Trainer(**trainer_kwargs, callbacks=callbacks)
     exp_manager(trainer, config.exp_manager)
+
+    # Keep only 1 full checkpoint (last.ckpt, with optimizer states) for 12h resumption,
+    # while exp_manager keeps up to save_top_k=3 weights-only checkpoints (~2.4 GB each).
+    if save_last and save_weights_only:
+        trainer.callbacks.append(
+            ModelCheckpoint(
+                dirpath=_resolve_checkpoint_dirpath(trainer, exp_dir),
+                filename="last",
+                monitor=None,
+                save_top_k=1,
+                save_last=False,
+                save_weights_only=False,
+                enable_version_counter=False,
+                save_on_train_epoch_end=False,
+            )
+        )
 
     # Must come AFTER exp_manager so NeMoModelCheckpoint saves & frees RAM first
     trainer.callbacks.append(
@@ -126,6 +172,8 @@ def train_fongbe(
         setup_kwargs["clean"] = True
     if filtered_ids_jsonl is not None:
         setup_kwargs["filtered_ids_jsonl"] = filtered_ids_jsonl
+    if outlier_calib_size != 512:
+        setup_kwargs["outlier_calib_size"] = int(outlier_calib_size)
     asr_model = setup_model_for_training(config, **setup_kwargs)
     enable_gradient_checkpointing(asr_model)
 

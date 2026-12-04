@@ -15,6 +15,7 @@ from nemo.collections.asr.models.ssl_models import EncDecDenoiseMaskedTokenPredM
 from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import IterableDataset
 
+from fongbe.callbacks.encoder_freeze import EncoderFreezeWarmupCallback
 from fongbe.finetune.model import extract_encoder_state_dict, setup_differential_lr
 from fongbe.pretrain.recipe import decode_audio_sample
 
@@ -168,47 +169,6 @@ class SSLAudioDataset(IterableDataset):
 
             if not self.cycle or not yielded_any:
                 break
-
-
-class EncoderFreezeWarmupCallback(Callback):
-    """Freeze ``pl_module.encoder`` during head warmup and unfreeze cleanly at ``freeze_steps``."""
-
-    def __init__(self, freeze_steps: int = 500):
-        super().__init__()
-        self.freeze_steps = max(0, int(freeze_steps))
-        self._encoder_frozen: bool | None = None
-
-    @staticmethod
-    def _set_encoder_frozen(pl_module: Any, freeze: bool) -> None:
-        encoder = getattr(pl_module, "encoder", None)
-        if encoder is None:
-            return
-        for param in encoder.parameters():
-            param.requires_grad = not freeze
-            if freeze:
-                param.grad = None
-        encoder.eval() if freeze else encoder.train()
-
-    def _sync_freeze_state(self, trainer: Any, pl_module: Any) -> None:
-        if self.freeze_steps <= 0:
-            if self._encoder_frozen is not False:
-                self._set_encoder_frozen(pl_module, False)
-                self._encoder_frozen = False
-            return
-
-        should_freeze = int(getattr(trainer, "global_step", 0)) < self.freeze_steps
-        if self._encoder_frozen is not should_freeze:
-            self._set_encoder_frozen(pl_module, should_freeze)
-            self._encoder_frozen = should_freeze
-
-    def on_train_start(self, trainer: Any, pl_module: Any) -> None:
-        self._sync_freeze_state(trainer, pl_module)
-
-    def on_train_epoch_start(self, trainer: Any, pl_module: Any) -> None:
-        self._sync_freeze_state(trainer, pl_module)
-
-    def on_train_batch_start(self, trainer: Any, pl_module: Any, batch: Any, batch_idx: int) -> None:
-        self._sync_freeze_state(trainer, pl_module)
 
 
 def _compute_masked_token_accuracy(

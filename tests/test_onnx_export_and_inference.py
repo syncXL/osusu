@@ -241,10 +241,23 @@ def test_inference_engine_autodetects_onnx_and_runs_methods_and_workflows(tmp_pa
             log_every=2,
             flush_every=1,
         )
-        assert hf_rows == [{"ID": "hf_1", "Target": "un nɔ́"}, {"ID": "hf_2", "Target": "un nɔ́"}]
+        assert hf_rows == [{"ID": "hf_1", "Target": "un nɔ1"}, {"ID": "hf_2", "Target": "un nɔ1"}]
         assert nested_out.is_file()
         inf_out = capsys.readouterr().out
         assert "[2/2]" in inf_out and "avg_rtf=" in inf_out and "clips/s" in inf_out
+
+        # Also verify syllabify_output=False preserves plain diacritics
+        raw_out = tmp_path / "nested" / "sub_dir" / "wf_onnx_hf_diacritics.csv"
+        hf_raw_rows, _ = workflows.inference_test_with_boosting(
+            model_dir=onnx_dir,
+            csv_path=None,
+            output_csv=raw_out,
+            load_dataset_fn=lambda *a, **k: fake_hf,
+            limit=2,
+            syllabify_output=False,
+            show_progress=False,
+        )
+        assert hf_raw_rows == [{"ID": "hf_1", "Target": "un nɔ́"}, {"ID": "hf_2", "Target": "un nɔ́"}]
 
         # Verify partial progress is already flushed to disk if interrupted mid-stream
         def _interrupting_stream(*_a, **_kw):
@@ -263,7 +276,7 @@ def test_inference_engine_autodetects_onnx_and_runs_methods_and_workflows(tmp_pa
         assert partial_out.is_file()
         with partial_out.open("r", encoding="utf-8", newline="") as pf:
             saved_partial = list(csv.DictReader(pf))
-        assert saved_partial == [{"ID": "part_1", "Target": "un nɔ́"}]
+        assert saved_partial == [{"ID": "part_1", "Target": "un nɔ1"}]
 
 
 def test_export_and_quantize_onnx_bn_order_artifacts_and_cleanup(tmp_path, monkeypatch):

@@ -18,12 +18,21 @@ Documented choices:
 """
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
+from typing import Any
 
 # Fon tones, as combining marks (NFD)
 ACUTE, CARON, GRAVE, CIRCUMFLEX, MACRON = "́", "̌", "̀", "̂", "̄"
 TONES = frozenset({ACUTE, CARON, GRAVE, CIRCUMFLEX, MACRON})
+TONE_DIGITS = {
+    ACUTE: "1",
+    GRAVE: "2",
+    CARON: "3",
+    CIRCUMFLEX: "4",
+    MACRON: "5",
+}
 # Diacritics with no tonal value in Fon, found in the corpus: removed
 SPURIOUS = frozenset({"̧", "̈", "̣"})     # cedilla, diaeresis, dot below
 LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz") | {"ɔ", "ɖ", "ɛ"}
@@ -110,6 +119,84 @@ def digit_sequence(t: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFD", t) if c in DIGITS)
 
 
+def _coerce_text(text: Any) -> str:
+    """Return ``""`` for ``None``/``NaN``/``NA`` and ``str(text)`` otherwise."""
+    if text is None:
+        return ""
+    if isinstance(text, str):
+        return text
+    try:
+        if math.isnan(text):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    if type(text).__name__ == "NAType":
+        return ""
+    return str(text)
+
+
+def _units(word: str) -> list[list[Any]]:
+    """Group base characters with their combining marks: ``[[char, [marks]], ...]``."""
+    out: list[list[Any]] = []
+    for c in word:
+        if unicodedata.category(c).startswith("M") and out:
+            out[-1][1].append(c)
+        elif not unicodedata.category(c).startswith("M"):
+            out.append([c, []])
+    return out
+
+
+def syllables(text: Any) -> list[tuple[str, str]]:
+    """Split normalised text into ``(base, tone_marks)`` Zindi syllables (matches ``score.py``)."""
+    cleaned = _coerce_text(text)
+    if not cleaned:
+        return []
+    syllable_vowels = VOWELS | {"ə"}
+    res: list[tuple[str, str]] = []
+    for word in tonal_target(cleaned).split():
+        u = _units(word)
+        i = 0
+        onset = ""
+        while i < len(u):
+            b, m = u[i]
+            tone = "".join(sorted(x for x in m if x in TONES))
+            other = "".join(x for x in m if x not in TONES)
+            if b in syllable_vowels:
+                base = onset + b + other
+                onset = ""
+                if (
+                    i + 1 < len(u)
+                    and u[i + 1][0] == "n"
+                    and not u[i + 1][1]
+                    and (i + 2 >= len(u) or u[i + 2][0] not in syllable_vowels)
+                ):
+                    base += "n"
+                    i += 1
+                res.append((base, tone))
+                i += 1
+            elif tone:
+                res.append((onset + b + other, tone))
+                onset = ""
+                i += 1
+            else:
+                onset += b + other
+                i += 1
+        if onset:
+            res.append((onset, ""))
+    return res
+
+
+def syllabify(text: Any) -> str:
+    """Convert Fongbe text into space-separated Zindi syllables with tone digits ``1``–``5``."""
+    cleaned = _coerce_text(text)
+    if not cleaned.strip():
+        return ""
+    return " ".join(
+        unicodedata.normalize("NFC", base) + "".join(TONE_DIGITS[t] for t in tone)
+        for base, tone in syllables(cleaned)
+    )
+
+
 def _self_test() -> None:
     assert eval_space("Un nɔ́ ɖɔxó, kpódó mɛ!") == "un nɔ ɖɔxo kpodo mɛ"
     assert eval_space("D'é mɛ 2026 \"bureau\".") == "dé mɛ bureau".replace("é", "e")
@@ -121,6 +208,8 @@ def _self_test() -> None:
     assert eval_space("ɛ́ ε ð") == "ɛ ɛ ɖ"                  # look-alike characters
     assert strip_tones(unicodedata.normalize("NFD", "ń")) == unicodedata.normalize("NFD", "ń")
     assert eval_space("  a   ́ b ") == "a b"                 # orphan tone, multiple spaces
+    assert syllabify("Un nɔ́ ɖu nǔ") == "un nɔ1 ɖu nu3"
+    assert syllabify(None) == "" and syllabify(float("nan")) == ""
     for t in ("Nɛ́ ká gbɔn", "É cí nú mì ɖɔ"):
         assert normalize(normalize(t)) == normalize(t)     # idempotence
     print("normalize.py: self-test OK")

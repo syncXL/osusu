@@ -23,7 +23,7 @@ import json
 import sys
 import unicodedata as ud
 from pathlib import Path
-from fongbe.utils.normalize import tonal_target 
+from fongbe.utils.normalize import TONE_DIGITS, syllabify, tonal_target
 
 from rapidfuzz.distance import Levenshtein  # required, version pinned in requirements.txt
 
