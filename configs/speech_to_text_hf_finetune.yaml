@@ -164,8 +164,6 @@ trainer:
   logger: false
   benchmark: false
   
-
-
 exp_manager:
   exp_dir: null
   name: ${name}

@@ -87,6 +87,7 @@ def pretrain_fongbe(
 
     callbacks = [
         f_call.HFStreamCheckpointCallback(),
+        f_call.HFStreamingEpochCallback(),
         EncoderFreezeWarmupCallback(freeze_steps=freeze_encoder_steps),
     ]
     trainer = Trainer(

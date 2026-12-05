@@ -210,6 +210,93 @@ def test_state_dict_delegation_and_stream_callback():
     assert len(stream.loaded_states) == loaded_before + 1
 
 
+def test_hf_streaming_epoch_callback_unwraps_sets_epoch_and_clears_stale_resume_state(tmp_path):
+    from lightning.pytorch.utilities.combined_loader import CombinedLoader
+    from fongbe.callbacks.stream_callback import HFStreamingEpochCallback
+
+    class _FakeLeafHFStream:
+        def __init__(self):
+            self.epoch = 0
+            self.epochs_seen = []
+            self._starting_state_dict = {"examples_iterable": {"idx": 42}, "epoch": 0}
+
+        def set_epoch(self, epoch: int) -> None:
+            self.epoch = int(epoch)
+            self.epochs_seen.append(int(epoch))
+
+    class _AttrWrapper:
+        def __init__(self, inner, attr_name: str):
+            setattr(self, attr_name, inner)
+
+    # 1. Deep nested chain using dataset / _dataset / hf_dataset / iterable_dataset on standard DataLoader
+    leaf1 = _FakeLeafHFStream()
+    nested = _AttrWrapper(
+        _AttrWrapper(
+            _AttrWrapper(_AttrWrapper(leaf1, "iterable_dataset"), "hf_dataset"),
+            "_dataset",
+        ),
+        "dataset",
+    )
+    epoch_cb = HFStreamingEpochCallback()
+    trainer_dl = SimpleNamespace(
+        current_epoch=3,
+        train_dataloader=SimpleNamespace(dataset=nested),
+    )
+    epoch_cb.on_train_epoch_start(trainer_dl, None)
+    assert leaf1.epoch == 3
+    assert leaf1.epochs_seen == [3]
+    assert leaf1._starting_state_dict is None
+
+    # 2. CombinedLoader wrapping multiple DataLoaders
+    leaf2 = _FakeLeafHFStream()
+    leaf3 = _FakeLeafHFStream()
+    combined = CombinedLoader(
+        {
+            "fon": SimpleNamespace(dataset=_AttrWrapper(leaf2, "hf_dataset")),
+            "ewe": SimpleNamespace(dataset=_AttrWrapper(leaf3, "_dataset")),
+        }
+    )
+    trainer_combined = SimpleNamespace(current_epoch=5, train_dataloader=combined)
+    epoch_cb.on_train_epoch_start(trainer_combined, None)
+    assert leaf2.epoch == 5 and leaf2._starting_state_dict is None
+    assert leaf3.epoch == 5 and leaf3._starting_state_dict is None
+
+    # 3. train_fongbe and pretrain_fongbe register HFStreamingEpochCallback
+    fake_trainer = MagicMock(callbacks=[])
+    fake_model = MagicMock()
+    fake_model.encoder.layers = []
+    with (
+        patch("fongbe.finetune.train_fongbe.hydra.utils.instantiate", return_value="mock_ddp"),
+        patch("fongbe.finetune.train_fongbe.Trainer", return_value=fake_trainer) as mock_ft_trainer,
+        patch("fongbe.finetune.train_fongbe.exp_manager"),
+        patch("fongbe.finetune.train_fongbe.setup_model_for_training", return_value=fake_model),
+    ):
+        train_fongbe(
+            model_name="dummy/model",
+            exp_dir=str(tmp_path / "exp_ft"),
+            repo_id="dummy/repo",
+            stage="stage1",
+        )
+    ft_cbs = [type(c).__name__ for c in mock_ft_trainer.call_args.kwargs["callbacks"]]
+    assert "HFStreamingEpochCallback" in ft_cbs
+
+    import importlib
+
+    fake_pretrain_trainer = MagicMock(callbacks=[], global_rank=0, world_size=1)
+    fake_ssl_model = MagicMock()
+    fake_ssl_model.encoder.layers = []
+    pt_mod = importlib.import_module("fongbe.pretrain.pretrain_fongbe")
+    with (
+        patch.object(pt_mod, "Trainer", return_value=fake_pretrain_trainer) as mock_pt_trainer,
+        patch.object(pt_mod, "exp_manager"),
+        patch.object(pt_mod, "build_pretrain_streams", return_value=([], [], {})),
+        patch.object(pt_mod, "setup_ssl_model", return_value=fake_ssl_model),
+    ):
+        pt_mod.pretrain_fongbe(exp_dir=str(tmp_path / "exp_pt"), smoke_test=True)
+    pt_cbs = [type(c).__name__ for c in mock_pt_trainer.call_args.kwargs["callbacks"]]
+    assert "HFStreamingEpochCallback" in pt_cbs
+
+
 def test_dynamic_batching_cycle_and_empty_exit():
     # Stream with 3 short items (2 batches per pass with bs=2, sort_buffer_size=32)
     stream = FakeHFStream([2.0, 3.0, 4.0])
@@ -268,9 +355,9 @@ def test_recipe_config_and_env_vars():
     assert cfg_s2.model.train_ds.batch_duration == 48.0
     assert cfg_s2.model.joint.fused_batch_size == 1
     assert cfg_s2.model.joint.fuse_loss_wer is True
-    assert cfg_s2.trainer.accumulate_grad_batches == 8
+    assert cfg_s2.trainer.accumulate_grad_batches == 16
     assert cfg_s2.trainer.max_steps == 41760
-    assert cfg_s2.trainer.limit_train_batches == 4176 * 8
+    assert cfg_s2.trainer.limit_train_batches == 4176 * 16
     assert cfg_s2.trainer.val_check_interval == 8352
     assert cfg_s2.trainer.limit_train_batches % cfg_s2.trainer.val_check_interval == 0
     assert cfg_s2.trainer.gradient_clip_val == 1.0
@@ -289,7 +376,7 @@ def test_recipe_config_and_env_vars():
     cfg_smoke = load_fongbe_cfg(stage="stage2", smoke_test=True)
     assert cfg_smoke.trainer.max_epochs == 1
     assert cfg_smoke.trainer.max_steps == 20
-    assert cfg_smoke.trainer.limit_train_batches == 20 * 8
+    assert cfg_smoke.trainer.limit_train_batches == 20 * 16
 
 
 def test_setup_model_for_training_joint_timing_chunking_and_dl_wrap():

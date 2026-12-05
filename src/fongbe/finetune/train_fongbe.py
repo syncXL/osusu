@@ -123,7 +123,10 @@ def train_fongbe(
             **strategy_kwargs,
         )
 
-    callbacks = [f_call.HFStreamCheckpointCallback()]
+    callbacks = [
+        f_call.HFStreamCheckpointCallback(),
+        f_call.HFStreamingEpochCallback(),
+    ]
     if freeze_steps > 0:
         callbacks.append(f_call.EncoderFreezeWarmupCallback(freeze_steps=freeze_steps))
     trainer = Trainer(**trainer_kwargs, callbacks=callbacks)

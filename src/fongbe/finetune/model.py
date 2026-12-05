@@ -394,6 +394,9 @@ def setup_model_for_training(
     if init_encoder_from:
         encoder_sd = load_encoder_state_dict_from_source(init_encoder_from)
         asr_model.encoder.load_state_dict(encoder_sd, strict=True)
+        logging.info(
+            f"Loaded {len(encoder_sd)} pretrained encoder tensors from '{init_encoder_from}'."
+        )
 
     decoder_state = asr_model.decoder.state_dict()
     joint_state = asr_model.joint.state_dict()
