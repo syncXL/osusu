@@ -100,7 +100,7 @@ def load_fongbe_cfg(
         config.model.spec_augment.time_masks = 5
         config.model.spec_augment.time_width = 0.04
     else:
-        config.trainer.accumulate_grad_batches = 8
+        config.trainer.accumulate_grad_batches = 16
         config.trainer.val_check_interval = 8352
         config.model.optim.lr = 4e-5
         config.model.optim.sched.warmup_steps = 500
