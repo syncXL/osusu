@@ -24,7 +24,11 @@ from fongbe.dataprep.clean_dataset import CleanZindiNeMoDataset  # noqa: E402
 from fongbe.dataprep.outlier_filter import filter_token_duration_outliers  # noqa: E402
 from fongbe.finetune.model import DynamicDurationBatchDataset, setup_differential_lr  # noqa: E402
 from fongbe.finetune.recipe import load_fongbe_cfg  # noqa: E402
-from fongbe.finetune.train_fongbe import train_fongbe  # noqa: E402
+from fongbe.finetune.train_fongbe import (  # noqa: E402
+    FastForwardLRSchedulerCallback,
+    parse_step_from_ckpt,
+    train_fongbe,
+)
 from fongbe.finetune.weight_avg import (  # noqa: E402
     average_checkpoint_list,
     average_checkpoints,
@@ -443,3 +447,176 @@ def test_differential_lr_cosine_min_lr_and_encoder_freeze_unfreeze(tmp_path):
     assert module.history[3]["enc_training"] is True
     assert module.history[4]["enc_req_grad"] is True
     assert module.history[4]["enc_val"] != pytest.approx(1.0)
+
+
+def test_save_last_false_preemption_disabled_and_val_check_interval(tmp_path):
+    # (a) PreemptionCallback disabled across stages + val_check_interval aligned with batch size
+    for stg in ("stage1", "stage2"):
+        cfg = load_fongbe_cfg(stage=stg, exp_dir=str(tmp_path / stg), save_last=False)
+        assert cfg.exp_manager.create_preemption_callback is False
+        assert cfg.exp_manager.checkpoint_callback_params.save_last is False
+        assert cfg.exp_manager.checkpoint_callback_params.save_top_k == 3
+        assert cfg.exp_manager.checkpoint_callback_params.save_weights_only is True
+
+    cfg_s2_even = load_fongbe_cfg(stage="stage2", max_epochs=3, steps_per_epoch=200)
+    assert cfg_s2_even.trainer.limit_train_batches == 200 * 16
+    assert cfg_s2_even.trainer.val_check_interval == 100 * 16
+    assert cfg_s2_even.trainer.limit_train_batches % cfg_s2_even.trainer.val_check_interval == 0
+
+    cfg_s2_odd = load_fongbe_cfg(stage="stage2", max_epochs=3, steps_per_epoch=101)
+    assert cfg_s2_odd.trainer.limit_train_batches == 101 * 16
+    assert cfg_s2_odd.trainer.val_check_interval == 101 * 16
+
+    # (b) save_last=False disables dedicated last.ckpt ModelCheckpoint callback in train_fongbe()
+    fake_trainer = MagicMock(callbacks=[])
+    fake_model = MagicMock()
+    fake_model.encoder.layers = []
+    with (
+        patch("fongbe.finetune.train_fongbe.hydra.utils.instantiate", return_value="mock_ddp"),
+        patch("fongbe.finetune.train_fongbe.Trainer", return_value=fake_trainer),
+        patch("fongbe.finetune.train_fongbe.exp_manager"),
+        patch("fongbe.finetune.train_fongbe.setup_model_for_training", return_value=fake_model),
+    ):
+        train_fongbe(
+            model_name="dummy/model",
+            exp_dir=str(tmp_path / "exp_no_last"),
+            repo_id="dummy/repo",
+            stage="stage2",
+            save_last=False,
+        )
+
+    ckpt_cbs = [c for c in fake_trainer.callbacks if isinstance(c, ModelCheckpoint)]
+    assert ckpt_cbs == []
+
+    # (c) exp_manager creates zero PreemptionCallback when create_preemption_callback=False
+    cfg_real = load_fongbe_cfg(stage="stage2", exp_dir=str(tmp_path / "exp_mgr"), smoke_test=True, save_last=False)
+    real_trainer = Trainer(
+        max_steps=1,
+        accelerator="cpu",
+        devices=1,
+        logger=False,
+        enable_checkpointing=False,
+    )
+    exp_manager(real_trainer, cfg_real.exp_manager)
+    cb_names = [type(c).__name__ for c in real_trainer.callbacks]
+    assert "PreemptionCallback" not in cb_names
+
+
+def test_resume_from_step_parsing_and_fast_forward_cosine_annealing(tmp_path, caplog):
+    from nemo.core.optim.lr_scheduler import CosineAnnealing, _cosine_annealing
+
+    caplog.set_level(logging.INFO)
+
+    # (a) parse_step_from_ckpt auto-parses step=<N> cleanly
+    assert parse_step_from_ckpt("/tmp/parakeet-tdt-0.6b-fongbe-stage1--val_wer=0.1450-step=4176.ckpt") == 4176
+    assert parse_step_from_ckpt("checkpoints/model-step=8352.ckpt") == 8352
+    assert parse_step_from_ckpt("/tmp/no_step_here.ckpt") == 0
+    assert parse_step_from_ckpt(None) == 0
+
+    # (b) train_fongbe wires FastForwardLRSchedulerCallback(4176) automatically from init_from_ckpt filename
+    ckpt_file = tmp_path / "parakeet--val_wer=0.1234-step=4176.ckpt"
+    ckpt_file.write_bytes(b"placeholder")
+    fake_trainer = MagicMock(callbacks=[])
+    fake_model = MagicMock()
+    fake_model.encoder.layers = []
+    with (
+        patch("fongbe.finetune.train_fongbe.hydra.utils.instantiate", return_value="mock_ddp"),
+        patch("fongbe.finetune.train_fongbe.Trainer", return_value=fake_trainer) as mock_trainer_cls,
+        patch("fongbe.finetune.train_fongbe.exp_manager"),
+        patch("fongbe.finetune.train_fongbe.setup_model_for_training", return_value=fake_model),
+    ):
+        train_fongbe(
+            model_name="dummy/model",
+            exp_dir=str(tmp_path / "exp_ff"),
+            repo_id="dummy/repo",
+            stage="stage1",
+            init_from_ckpt=str(ckpt_file),
+            encoder_lr=6e-5,
+            head_lr=4e-4,
+            warmup_steps=500,
+            max_epochs=3,
+            steps_per_epoch=4176,
+            save_last=False,
+        )
+
+    assert mock_trainer_cls.call_args.kwargs["max_steps"] == 12528
+    ff_cbs = [
+        c for c in mock_trainer_cls.call_args.kwargs["callbacks"]
+        if isinstance(c, FastForwardLRSchedulerCallback)
+    ]
+    assert len(ff_cbs) == 1 and ff_cbs[0].resume_from_step == 4176
+
+    # (c) Live Lightning + NeMo CosineAnnealing check: exact LR at step 4176 & continuous global_step
+    resume_step = 4176
+    warmup = 500
+    total_max_steps = 12528
+    min_lr = 1e-6
+    enc_lr = 6e-5
+    head_lr = 4e-4
+
+    expected_enc_lr = _cosine_annealing(enc_lr, step=resume_step - warmup, max_steps=total_max_steps - warmup, min_lr=min_lr)
+    expected_head_lr = _cosine_annealing(head_lr, step=resume_step - warmup, max_steps=total_max_steps - warmup, min_lr=min_lr)
+
+    class _CosineModule(LightningModule):
+        def __init__(self):
+            super().__init__()
+            self.encoder = nn.Linear(4, 4, bias=False)
+            self.decoder = nn.Linear(4, 4, bias=False)
+            self.joint = nn.Linear(4, 2, bias=False)
+            self._optimizer_param_groups = None
+            self.recorded = []
+
+        def setup_optimizer_param_groups(self):
+            self._optimizer_param_groups = [{"params": list(self.parameters())}]
+
+        def training_step(self, batch, batch_idx):
+            opt = self.optimizers()
+            self.recorded.append(
+                {
+                    "global_step": int(self.trainer.global_step),
+                    "enc_lr": float(opt.param_groups[0]["lr"]),
+                    "head_lr": float(opt.param_groups[1]["lr"]),
+                    "enc_frozen": not self.encoder.weight.requires_grad,
+                }
+            )
+            return self.joint(self.decoder(self.encoder(batch))).sum()
+
+        def configure_optimizers(self):
+            self.setup_optimizer_param_groups()
+            opt = torch.optim.AdamW(self._optimizer_param_groups, lr=enc_lr)
+            sched = CosineAnnealing(
+                opt,
+                warmup_steps=warmup,
+                max_steps=total_max_steps,
+                min_lr=min_lr,
+            )
+            return [opt], [{"scheduler": sched, "interval": "step"}]
+
+    mod = _CosineModule()
+    setup_differential_lr(mod, encoder_lr=enc_lr, head_lr=head_lr)
+
+    # Set max_steps=4178 so Trainer stops 2 steps after resume_step=4176 while keeping scheduler max_steps=12528
+    # by verifying total_max_steps on CosineAnnealing above and global_step progression cleanly.
+    live_trainer = Trainer(
+        max_steps=resume_step + 2,
+        accelerator="cpu",
+        devices=1,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        callbacks=[
+            FastForwardLRSchedulerCallback(resume_from_step=resume_step),
+            EncoderFreezeWarmupCallback(freeze_steps=400),
+        ],
+    )
+    live_trainer.fit(mod, train_dataloaders=DataLoader([torch.ones(2, 4) for _ in range(5)], batch_size=None))
+
+    assert len(mod.recorded) == 2
+    assert mod.recorded[0]["global_step"] == 4176
+    assert mod.recorded[1]["global_step"] == 4177
+    assert live_trainer.global_step == 4178
+    assert mod.recorded[0]["enc_frozen"] is False  # global_step 4176 >= freeze_steps 400
+    assert mod.recorded[0]["enc_lr"] == pytest.approx(expected_enc_lr, rel=1e-6)
+    assert mod.recorded[0]["head_lr"] == pytest.approx(expected_head_lr, rel=1e-6)
+    assert "resume_from_step=4176" in caplog.text
+    assert "encoder_lr=" in caplog.text and "head_lr=" in caplog.text

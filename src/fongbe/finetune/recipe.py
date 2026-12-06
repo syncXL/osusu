@@ -101,7 +101,6 @@ def load_fongbe_cfg(
         config.model.spec_augment.time_width = 0.04
     else:
         config.trainer.accumulate_grad_batches = 16
-        config.trainer.val_check_interval = 8352
         config.model.optim.lr = 4e-5
         config.model.optim.sched.warmup_steps = 500
         config.model.optim.sched.warmup_ratio = None
@@ -115,6 +114,18 @@ def load_fongbe_cfg(
         )
         config.trainer.max_steps = config.trainer.max_epochs * cur_spe
 
+    resolved_steps_per_epoch = config.trainer.max_steps // max(1, config.trainer.max_epochs)
+    config.trainer.limit_train_batches = (
+        resolved_steps_per_epoch * config.trainer.accumulate_grad_batches
+    )
+    if not clean and stage != "stage1":
+        if resolved_steps_per_epoch >= 2 and resolved_steps_per_epoch % 2 == 0:
+            config.trainer.val_check_interval = (
+                (resolved_steps_per_epoch // 2) * config.trainer.accumulate_grad_batches
+            )
+        else:
+            config.trainer.val_check_interval = config.trainer.limit_train_batches
+
     if smoke_test:
         config.trainer.max_epochs = 1
         config.trainer.max_steps = 20
@@ -123,6 +134,10 @@ def load_fongbe_cfg(
         config.trainer.limit_val_batches = 5
         config.model.optim.sched.warmup_steps = 5
         config.model.optim.sched.warmup_ratio = None
+        resolved_steps_per_epoch = config.trainer.max_steps // max(1, config.trainer.max_epochs)
+        config.trainer.limit_train_batches = (
+            resolved_steps_per_epoch * config.trainer.accumulate_grad_batches
+        )
 
     if encoder_lr is not None:
         config.model.optim.lr = float(encoder_lr)
@@ -132,11 +147,6 @@ def load_fongbe_cfg(
     if min_lr is not None:
         config.model.optim.sched.min_lr = float(min_lr)
 
-    resolved_steps_per_epoch = config.trainer.max_steps // max(1, config.trainer.max_epochs)
-    config.trainer.limit_train_batches = (
-        resolved_steps_per_epoch * config.trainer.accumulate_grad_batches
-    )
-
     for ds_cfg in (config.model.train_ds, config.model.validation_ds):
         ds_cfg.num_workers = 0
         ds_cfg.pin_memory = False
@@ -144,6 +154,8 @@ def load_fongbe_cfg(
 
     config.exp_manager.exp_dir = None
     config.exp_manager.explicit_log_dir = exp_dir
+    with open_dict(config.exp_manager):
+        config.exp_manager.create_preemption_callback = False
 
     # Top-K checkpoints use save_weights_only=True (~2.4 GB each vs ~7.4 GB with optimizer states).
     # When save_weights_only=True, save_last=True is handled by a dedicated full last.ckpt callback

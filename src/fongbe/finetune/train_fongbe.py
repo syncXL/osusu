@@ -1,6 +1,7 @@
 import datetime
 import os
 from pathlib import Path
+import re
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
@@ -17,6 +18,16 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 from fongbe import callbacks as f_call
 from fongbe.finetune import recipe as fine_tune_fongbe
 from fongbe.finetune.model import setup_model_for_training
+
+FastForwardLRSchedulerCallback = f_call.FastForwardLRSchedulerCallback
+
+
+def parse_step_from_ckpt(ckpt_path: str | Path | None) -> int:
+    """Extract ``step=<N>`` from a checkpoint filename, returning ``0`` if absent."""
+    if not ckpt_path:
+        return 0
+    match = re.search(r"step=(\d+)", Path(str(ckpt_path)).name)
+    return int(match.group(1)) if match else 0
 
 
 def enable_gradient_checkpointing(asr_model):
@@ -77,6 +88,7 @@ def train_fongbe(
     clean: bool = False,
     filtered_ids_jsonl: str | None = None,
     init_from_ckpt: str | None = None,
+    resume_from_step: int | None = None,
     max_epochs: int | None = None,
     steps_per_epoch: int | None = None,
 ):
@@ -127,6 +139,13 @@ def train_fongbe(
         f_call.HFStreamCheckpointCallback(),
         f_call.HFStreamingEpochCallback(),
     ]
+    resolved_resume_step = (
+        max(0, int(resume_from_step))
+        if resume_from_step is not None
+        else parse_step_from_ckpt(init_from_ckpt)
+    )
+    if resolved_resume_step > 0:
+        callbacks.append(f_call.FastForwardLRSchedulerCallback(resume_from_step=resolved_resume_step))
     if freeze_steps > 0:
         callbacks.append(f_call.EncoderFreezeWarmupCallback(freeze_steps=freeze_steps))
     trainer = Trainer(**trainer_kwargs, callbacks=callbacks)

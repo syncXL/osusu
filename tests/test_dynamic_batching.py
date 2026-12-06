@@ -358,7 +358,7 @@ def test_recipe_config_and_env_vars():
     assert cfg_s2.trainer.accumulate_grad_batches == 16
     assert cfg_s2.trainer.max_steps == 41760
     assert cfg_s2.trainer.limit_train_batches == 4176 * 16
-    assert cfg_s2.trainer.val_check_interval == 8352
+    assert cfg_s2.trainer.val_check_interval == (4176 // 2) * 16
     assert cfg_s2.trainer.limit_train_batches % cfg_s2.trainer.val_check_interval == 0
     assert cfg_s2.trainer.gradient_clip_val == 1.0
     assert cfg_s2.model.optim.sched.warmup_steps == 500
