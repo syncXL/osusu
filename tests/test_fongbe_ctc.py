@@ -96,6 +96,31 @@ def test_build_vocab_preserves_tones_no_zero_and_roundtrips(tmp_path):
         assert tonal_target(restored) == tonal_target(s)
 
 
+def test_build_vocab_from_txt_files_via_api_and_cli(tmp_path):
+    from fongbe_ctc.build_vocab import main as build_vocab_main
+
+    txt_file = tmp_path / "transcripts.txt"
+    txt_file.write_text(
+        "\n  Un nɔ́ à ɖu nǔ!  \n\n\tMǐ ná yi kɔ́xojí.\n   \n",
+        encoding="utf-8",
+    )
+
+    api_dir = tmp_path / "vocab_api"
+    vocab_api, _ = build_and_save_vocab(api_dir, txt_paths=[txt_file])
+    for tok in ("u", "n", "ɔ", "ɖ", "k", "x", "1", "2", "3", "|", "[UNK]", "[PAD]"):
+        assert tok in vocab_api
+    assert "0" not in vocab_api
+    assert (api_dir / "vocab.json").is_file()
+
+    cli_dir = tmp_path / "vocab_cli"
+    rc = build_vocab_main(["--output-dir", str(cli_dir), "--txt", str(txt_file)])
+    assert rc == 0
+    cli_vocab = json.loads((cli_dir / "vocab.json").read_text(encoding="utf-8"))
+    assert cli_vocab == vocab_api
+    cli_proc = Wav2Vec2BertProcessor.from_pretrained(str(cli_dir), local_files_only=True)
+    assert cli_proc.tokenizer.decode(cli_proc.tokenizer("un nɔ1 a2 ɖu nu3").input_ids) == "un nɔ1 a2 ɖu nu3"
+
+
 def test_tri_stage_lr_scheduler_and_resume_mini_warmup():
     param = torch.nn.Parameter(torch.zeros(2, 2))
     opt_main = torch.optim.AdamW([param], lr=1e-4)

@@ -83,6 +83,7 @@ def scan_transcripts(
     *,
     texts: Iterable[str] | None = None,
     csv_paths: Sequence[str | Path] | None = None,
+    txt_paths: Sequence[str | Path] | None = None,
     dataset_id: str | None = None,
     dataset_config: str | None = None,
     splits: Sequence[str] = ("train",),
@@ -90,7 +91,7 @@ def scan_transcripts(
     max_rows: int | None = None,
     load_dataset_fn: Any = None,
 ) -> list[str]:
-    """Collect raw transcripts from direct strings, local CSVs, and/or HF datasets."""
+    """Collect raw transcripts from direct strings, local CSVs, local TXT files, and/or HF datasets."""
     collected: list[str] = []
 
     if texts is not None:
@@ -110,6 +111,19 @@ def scan_transcripts(
                     txt = _extract_row_text(row, text_column=text_column)
                     if txt:
                         collected.append(txt)
+                        if max_rows is not None and len(collected) >= int(max_rows):
+                            return collected
+
+    if txt_paths:
+        for txt_path in txt_paths:
+            path = Path(txt_path)
+            if not path.is_file():
+                raise FileNotFoundError(f"Transcript TXT not found: '{path}'")
+            with path.open("r", encoding="utf-8-sig") as f:
+                for line in f:
+                    stripped = line.strip()
+                    if stripped:
+                        collected.append(stripped)
                         if max_rows is not None and len(collected) >= int(max_rows):
                             return collected
 
@@ -173,6 +187,7 @@ def build_and_save_vocab(
     *,
     texts: Iterable[str] | None = None,
     csv_paths: Sequence[str | Path] | None = None,
+    txt_paths: Sequence[str | Path] | None = None,
     dataset_id: str | None = None,
     dataset_config: str | None = None,
     splits: Sequence[str] = ("train",),
@@ -187,7 +202,7 @@ def build_and_save_vocab(
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    if texts is None and not csv_paths and not dataset_id:
+    if texts is None and not csv_paths and not txt_paths and not dataset_id:
         repo_root = Path(__file__).parents[2].resolve()
         default_csvs = [
             repo_root / "data" / "Train_reliable.csv",
@@ -202,6 +217,7 @@ def build_and_save_vocab(
     transcripts = scan_transcripts(
         texts=texts,
         csv_paths=csv_paths,
+        txt_paths=txt_paths,
         dataset_id=dataset_id,
         dataset_config=dataset_config,
         splits=splits,
@@ -245,6 +261,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build shared character+tone CTC vocabulary and processor.")
     parser.add_argument("--output-dir", required=True, help="Directory to write vocab.json and processor files.")
     parser.add_argument("--csv", nargs="*", default=None, help="Local CSV paths (e.g. Train_reliable.csv Train_religious.csv).")
+    parser.add_argument("--txt", nargs="*", default=None, help="Local UTF-8 .txt transcript files (one transcript per line).")
     parser.add_argument("--dataset-id", default=None, help="Optional HF dataset ID (e.g. nolimitsxl/fongbe-zindi).")
     parser.add_argument("--splits", nargs="+", default=["train"], help="HF splits to scan.")
     parser.add_argument("--include-rare-tones", action="store_true", help="Include rare tones 4/5 in addition to 1/2/3.")
@@ -253,6 +270,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     vocab, _ = build_and_save_vocab(
         output_dir=args.output_dir,
         csv_paths=args.csv,
+        txt_paths=args.txt,
         dataset_id=args.dataset_id,
         splits=args.splits,
         include_rare_tones=args.include_rare_tones,
