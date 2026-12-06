@@ -232,7 +232,7 @@ def build_ctc_trainer_and_model(
     )
     resolved_precision = precision or ("16-mixed" if resolved_accel == "gpu" else "32-true")
     strategy: Any = (
-        DDPStrategy(find_unused_parameters=False, timeout=datetime.timedelta(minutes=20))
+        DDPStrategy(find_unused_parameters=True, timeout=datetime.timedelta(minutes=20))
         if num_devices > 1 and resolved_accel == "gpu"
         else "auto"
     )
