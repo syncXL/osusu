@@ -263,7 +263,7 @@ class FongbeCTCLightningModule(pl.LightningModule):
         del batch_idx
         outputs = self(**batch)
         loss = outputs.loss
-        self.log("train_loss", loss, prog_bar=True, on_step=True, on_epoch=True, sync_dist=True)
+        self.log("train_loss", loss, prog_bar=True, on_step=True, on_epoch=False, sync_dist=False)
         return loss
 
     def validation_step(self, batch: dict[str, torch.Tensor], batch_idx: int) -> torch.Tensor:

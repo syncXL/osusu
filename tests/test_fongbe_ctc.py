@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from lightning.pytorch.callbacks import ModelCheckpoint
 import numpy as np
 import pytest
 import soundfile as sf
@@ -24,7 +25,8 @@ from fongbe_ctc.build_vocab import (
     decode_ctc_prediction,
     normalize_ctc_text,
 )
-from fongbe_ctc.data import CTCDataCollator, FongbeCTCDataModule
+from fongbe_ctc.callbacks import HFCheckpointSyncCallback, PlainTextLoggingCallback
+from fongbe_ctc.data import CTCDataCollator, FongbeCTCDataModule, _CTCPreparedIterableDataset
 from fongbe_ctc.model import (
     FongbeCTCLightningModule,
     TriStageLRScheduler,
@@ -32,8 +34,11 @@ from fongbe_ctc.model import (
     tri_stage_lr_scale,
 )
 from fongbe_ctc.train import (
+    AsyncHFHubUploadCallback,
     build_ctc_trainer_and_model,
+    compute_batches_per_epoch,
     parse_step_from_ckpt,
+    train_ctc,
 )
 
 
@@ -319,6 +324,8 @@ def test_ctc_1_batch_smoke_save_weights_only_and_resume_global_step(tmp_path, ca
             max_steps=1,
             val_check_interval=1.0,
             save_top_k=3,
+            save_last=False,
+            save_weights_only=True,
             streaming=False,
             train_records=train_records,
             val_records=val_records,
@@ -336,7 +343,12 @@ def test_ctc_1_batch_smoke_save_weights_only_and_resume_global_step(tmp_path, ca
     assert "val_wer" in trainer.callback_metrics
     assert "val_cer" in trainer.callback_metrics
     assert "val_zindi_w_wer" in trainer.callback_metrics
+    assert trainer.progress_bar_callback is None
+    cb_types = [type(cb) for cb in trainer.callbacks]
+    assert cb_types.index(ModelCheckpoint) < cb_types.index(AsyncHFHubUploadCallback)
     mock_api.upload_folder.assert_called()
+    assert mock_api.upload_folder.call_args.kwargs["folder_path"] == str(exp_dir)
+    assert mock_api.upload_folder.call_args.kwargs["delete_patterns"] == ["checkpoints/*.ckpt"]
 
     # Check save_weights_only=True & save_last=False -> top-k ckpt has state_dict without optimizer_states
     ckpts = list((exp_dir / "checkpoints").glob("*.ckpt"))
@@ -394,8 +406,15 @@ def test_ctc_1_batch_smoke_save_weights_only_and_resume_global_step(tmp_path, ca
     trainer2.fit(lit2, datamodule=dm2)
     assert trainer2.global_step == 402
     captured_stdout = capsys.readouterr().out
+    assert "\x1b[" not in captured_stdout
     assert "FongbeCTCLightningModule is_gradient_checkpointing=True" in captured_stdout
     assert "Checkpointed layers: 2" in captured_stdout
+    assert "[Val | Epoch 0 | Step 1]" in captured_stdout
+    assert "val_loss=" in captured_stdout
+    assert "val_wer=" in captured_stdout
+    assert "val_zindi_w_wer=" in captured_stdout
+    assert "[HF Upload] Uploaded" in captured_stdout
+    assert ckpts[0].name in captured_stdout
 
     # Verify multi-GPU DDP config sets find_unused_parameters=True (masked_spec_embed safety)
     with patch("fongbe_ctc.train.Trainer", return_value=MagicMock()) as mock_ddp_trainer:
@@ -414,3 +433,348 @@ def test_ctc_1_batch_smoke_save_weights_only_and_resume_global_step(tmp_path, ca
         )
     ddp_strategy = mock_ddp_trainer.call_args.kwargs["strategy"]
     assert ddp_strategy._ddp_kwargs["find_unused_parameters"] is True
+
+
+def test_plain_text_logging_and_hf_ckpt_upload_callback(tmp_path, capsys):
+    import threading
+
+    cb = PlainTextLoggingCallback(log_every_n_steps=50)
+    fake_opt = SimpleNamespace(param_groups=[{"lr": 5e-5}])
+    fake_trainer = SimpleNamespace(
+        is_global_zero=True,
+        sanity_checking=False,
+        current_epoch=0,
+        global_step=49,
+        max_steps=2088,
+        callback_metrics={"train_loss": torch.tensor(2.860)},
+        optimizers=[fake_opt],
+    )
+    cb.on_train_start(fake_trainer, None)
+    cb.on_train_batch_end(fake_trainer, None, None, None, 0)
+    assert capsys.readouterr().out == ""
+
+    # Non-rank-0 must stay silent even at step 50
+    fake_trainer.global_step = 50
+    fake_trainer.is_global_zero = False
+    cb.on_train_batch_end(fake_trainer, None, None, None, 1)
+    assert capsys.readouterr().out == ""
+
+    # Rank 0 at step 50 prints single clean plain-text line with no ANSI codes
+    fake_trainer.is_global_zero = True
+    cb.on_train_batch_end(fake_trainer, None, None, None, 2)
+    out = capsys.readouterr().out
+    assert "\x1b[" not in out
+    assert "[Epoch 0 | Step 50/2088] train_loss=2.860 lr=5.00e-05 elapsed=" in out
+
+    # AsyncHFHubUploadCallback must wait on prior in-flight upload during on_validation_end
+    exp_dir = tmp_path / "exp_upload"
+    ckpt_dir = exp_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    first_release = threading.Event()
+    calls: list[list[str]] = []
+
+    def _upload_folder(**kwargs):
+        cur_ckpts = sorted(p.name for p in (Path(kwargs["folder_path"]) / "checkpoints").glob("*.ckpt"))
+        calls.append(cur_ckpts)
+        if len(calls) == 1:
+            first_release.wait(timeout=2.0)
+
+    mock_api = MagicMock()
+    mock_api.upload_folder.side_effect = _upload_folder
+    up_cb = AsyncHFHubUploadCallback(repo_id="org/repo", exp_dir=exp_dir, path_in_repo="ctc", upload_on_val=True)
+    up_cb._api = mock_api
+
+    val_trainer = SimpleNamespace(is_global_zero=True, sanity_checking=False, current_epoch=0)
+    (ckpt_dir / "step=100.ckpt").write_bytes(b"ckpt1")
+    up_cb.on_train_epoch_end(val_trainer, None)  # starts background upload #1 (blocked on first_release)
+
+    (ckpt_dir / "step=200.ckpt").write_bytes(b"ckpt2")
+    release_timer = threading.Timer(0.05, first_release.set)
+    release_timer.start()
+    up_cb.on_validation_end(val_trainer, None)  # waits for upload #1, then schedules upload #2 with step=200.ckpt
+    up_cb.on_train_end(val_trainer, None)
+
+    assert len(calls) >= 2
+    assert "step=200.ckpt" in calls[-1]
+    upload_out = capsys.readouterr().out
+    assert "[HF Upload] Uploaded" in upload_out
+    assert "step=200.ckpt" in upload_out
+
+
+def test_streaming_cycle_limit_train_batches_and_sync_dist_false(tmp_path):
+    vocab_dir = tmp_path / "vocab_stream"
+    vocab, processor = build_and_save_vocab(vocab_dir, texts=["un nɔ́ à ɖu nǔ"])
+
+    class _FakeHFStream:
+        def __init__(self, items):
+            self.items = list(items)
+            self.epoch_history = []
+            self._starting_state_dict = {"epoch": 0, "idx": 1}
+
+        def cast_column(self, *a, **k):
+            return self
+
+        def shuffle(self, *a, **k):
+            return self
+
+        def set_epoch(self, ep):
+            self.epoch_history.append(ep)
+
+        def state_dict(self):
+            return {"epoch": self.epoch_history[-1] if self.epoch_history else 0}
+
+        def load_state_dict(self, sd):
+            self._starting_state_dict = dict(sd)
+
+        def __iter__(self):
+            return iter(self.items)
+
+    wav1 = _wav_bytes(0.6, sr=16000)
+    wav2 = _wav_bytes(0.7, sr=16000)
+    raw_items = [
+        {"id": "s1", "audio": {"bytes": wav1}, "transcription": "un nɔ́"},
+        {"id": "s2", "audio": {"bytes": wav2}, "transcription": "ɖu nǔ"},
+    ]
+    fake_stream = _FakeHFStream(raw_items)
+    iter_ds = _CTCPreparedIterableDataset(
+        fake_stream,
+        processor.tokenizer,
+        min_duration=0.1,
+        max_duration=10.0,
+        uncertain_outlier_sigma=None,
+        global_outlier_sigma=None,
+        cycle=True,
+    )
+    it = iter(iter_ds)
+    first_five = [next(it)["text"] for _ in range(5)]
+    assert len(first_five) == 5
+    assert fake_stream.epoch_history[:2] == [1, 2]
+    assert fake_stream._starting_state_dict is None
+
+    # Verify training_step sets sync_dist=False for train_loss
+    tiny_cfg = Wav2Vec2BertConfig(
+        vocab_size=len(vocab),
+        pad_token_id=vocab["[PAD]"],
+        hidden_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        intermediate_size=32,
+        conv_kernel_size=3,
+        add_adapter=True,
+        adapter_kernel_size=3,
+        adapter_stride=2,
+        num_adapter_layers=1,
+    )
+    lit = FongbeCTCLightningModule(
+        tokenizer=processor.tokenizer,
+        model=Wav2Vec2BertForCTC(tiny_cfg),
+        gradient_checkpointing=False,
+    )
+    log_calls = []
+    lit.log = lambda name, value, **kwargs: log_calls.append((name, kwargs))
+    fake_batch = {
+        "input_features": torch.randn(1, 20, 160),
+        "attention_mask": torch.ones(1, 20, dtype=torch.long),
+        "labels": torch.tensor([[1, 2]], dtype=torch.long),
+    }
+    lit.training_step(fake_batch, 0)
+    assert len(log_calls) == 1
+    assert log_calls[0][0] == "train_loss"
+    assert log_calls[0][1]["sync_dist"] is False
+    assert log_calls[0][1]["on_step"] is True
+
+    # Verify limit_train_batches = steps_per_epoch * accumulate_grad_batches & 25% val config
+    assert compute_batches_per_epoch(dataset_size=400, batch_size=4, world_size=2) == 50
+    assert compute_batches_per_epoch(dataset_hours=10.0, batch_size=4, world_size=2, avg_sample_duration=9.0) == 500
+    with patch("fongbe_ctc.train.Trainer", return_value=MagicMock()) as mock_trainer:
+        build_ctc_trainer_and_model(
+            vocab_dir=vocab_dir,
+            exp_dir=tmp_path / "exp_limit",
+            repo_id=None,
+            model=Wav2Vec2BertForCTC(tiny_cfg),
+            streaming=True,
+            steps_per_epoch=25,
+            accumulate_grad_batches=4,
+            num_epochs=2,
+            local_files_only=True,
+            accelerator="gpu",
+            devices=2,
+        )
+    kw = mock_trainer.call_args.kwargs
+    assert kw["limit_train_batches"] == 100
+    assert kw["max_steps"] == 50
+    assert kw["val_check_interval"] == 25
+    assert kw["limit_val_batches"] == 200
+    ckpt_cbs = [cb for cb in kw["callbacks"] if isinstance(cb, ModelCheckpoint)]
+    assert len(ckpt_cbs) == 1
+    assert ckpt_cbs[0].save_top_k == 2
+    assert ckpt_cbs[0].save_last is True
+    assert ckpt_cbs[0]._save_on_train_epoch_end is False
+
+
+def test_2rank_ddp_streaming_25pct_validation_sync_and_resume(tmp_path):
+    """Run an actual 2-process DDP smoke test with uneven streaming shards, batches_per_epoch=20, num_epochs=1, limit_val_batches=4."""
+    import subprocess
+    import sys
+
+    vocab_dir = tmp_path / "vocab_ddp"
+    build_and_save_vocab(vocab_dir, texts=["un nɔ́ à ɖu nǔ"])
+    exp_dir = tmp_path / "exp_ddp_2rank"
+
+    script = tmp_path / "run_ddp_smoke.py"
+    script.write_text(
+        f"""
+import io
+import json
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+import numpy as np
+import soundfile as sf
+from datasets import Dataset, IterableDataset
+from transformers import Wav2Vec2BertConfig, Wav2Vec2BertForCTC
+import fongbe_ctc.data as ctc_data
+from fongbe_ctc.train import build_ctc_trainer_and_model, train_ctc
+
+def make_wav(sec):
+    arr = np.sin(np.linspace(0.0, 12.0, int(sec * 16000), dtype=np.float32)) * 0.05
+    buf = io.BytesIO()
+    sf.write(buf, arr, 16000, format="WAV")
+    return buf.getvalue()
+
+w1, w2 = make_wav(0.5), make_wav(0.6)
+# Deliberately uneven across 2 shards (3 on one shard, 7 on the other) to exercise infinite cycling!
+shard_rows = [
+    {{"id": f"u{{i}}", "audio": {{"bytes": w1 if i % 2 == 0 else w2}}, "transcription": "un nɔ́" if i % 2 == 0 else "ɖu nǔ"}}
+    for i in range(10)
+]
+val_rows = [
+    {{"id": f"v{{i}}", "audio": {{"bytes": w1 if i % 2 == 0 else w2}}, "transcription": "un nɔ́" if i % 2 == 0 else "ɖu nǔ"}}
+    for i in range(8)
+]
+
+def fake_split_by_node(ds, rank, world_size):
+    rows = list(ds)
+    # Force strongly skewed train shards (7 vs 3) and balanced val shards (4 vs 4).
+    if len(rows) == 10:
+        sub = rows[:7] if rank == 0 else rows[7:]
+    else:
+        mid = len(rows) // 2
+        sub = rows[:mid] if rank == 0 else rows[mid:]
+    return IterableDataset.from_generator(lambda: (r for r in sub))
+
+def fake_load_dataset(dataset_id, *args, split="train", streaming=False, **kwargs):
+    rows = shard_rows if "train" in split else val_rows
+    return IterableDataset.from_generator(lambda: (r for r in rows))
+
+vocab_dir = Path({str(vocab_dir)!r})
+exp_dir = Path({str(exp_dir)!r})
+vocab = json.loads((vocab_dir / "vocab.json").read_text())
+cfg = Wav2Vec2BertConfig(
+    vocab_size=len(vocab),
+    pad_token_id=vocab["[PAD]"],
+    hidden_size=16,
+    num_hidden_layers=1,
+    num_attention_heads=2,
+    intermediate_size=32,
+    conv_kernel_size=3,
+    add_adapter=True,
+    adapter_kernel_size=3,
+    adapter_stride=2,
+    num_adapter_layers=1,
+    ctc_loss_reduction="mean",
+    ctc_zero_infinity=True,
+)
+
+val_steps = []
+orig_on_val_end = None
+from fongbe_ctc.callbacks import HFCheckpointSyncCallback
+orig_cb_val_end = HFCheckpointSyncCallback.on_validation_end
+
+def wrapped_val_end(self, trainer, pl_module):
+    if getattr(trainer, "is_global_zero", True) and not getattr(trainer, "sanity_checking", False):
+        val_steps.append(int(trainer.global_step))
+    return orig_cb_val_end(self, trainer, pl_module)
+
+mock_api = MagicMock()
+with (
+    patch.object(ctc_data, "split_dataset_by_node", side_effect=fake_split_by_node),
+    patch("huggingface_hub.HfApi", return_value=mock_api),
+    patch.object(HFCheckpointSyncCallback, "on_validation_end", wrapped_val_end),
+):
+    trainer, lit_model = train_ctc(
+        vocab_dir=vocab_dir,
+        exp_dir=exp_dir,
+        run_name="ddp-smoke",
+        repo_id="nolimitsxl/osusu-asr",
+        model=Wav2Vec2BertForCTC(cfg),
+        model_name="facebook/w2v-bert-2.0",
+        batch_size=1,
+        val_batch_size=1,
+        accumulate_grad_batches=1,
+        num_workers=0,
+        lr=1e-4,
+        num_epochs=1,
+        batches_per_epoch=20,
+        val_check_interval=0.25,
+        limit_val_batches=4,
+        save_top_k=2,
+        save_last=True,
+        save_weights_only=False,
+        streaming=True,
+        load_dataset_fn=fake_load_dataset,
+        local_files_only=True,
+        accelerator="cpu",
+        devices=2,
+    )
+    if trainer.is_global_zero:
+        assert trainer.global_step == 20, f"expected 20 got {{trainer.global_step}}"
+        assert val_steps == [5, 10, 15, 20], f"expected [5, 10, 15, 20] got {{val_steps}}"
+        assert mock_api.upload_folder.call_count == 4, f"expected 4 uploads got {{mock_api.upload_folder.call_count}}"
+        ckpts = sorted(p.name for p in (exp_dir / "checkpoints").glob("*.ckpt"))
+        assert "last.ckpt" in ckpts, ckpts
+        assert len(ckpts) <= 3, f"expected last + <=2 top-k, got {{ckpts}}"
+
+    # Verify seamless resume from last.ckpt via ckpt_path to 2 virtual epochs (step 40)
+    val_steps_resumed = []
+    def wrapped_val_end2(self, tr, pm):
+        if getattr(tr, "is_global_zero", True) and not getattr(tr, "sanity_checking", False):
+            val_steps_resumed.append(int(tr.global_step))
+        return orig_cb_val_end(self, tr, pm)
+
+    with patch.object(HFCheckpointSyncCallback, "on_validation_end", wrapped_val_end2):
+        trainer2, _ = train_ctc(
+            vocab_dir=vocab_dir,
+            exp_dir=exp_dir,
+            run_name="ddp-smoke",
+            repo_id="nolimitsxl/osusu-asr",
+            model=Wav2Vec2BertForCTC(cfg),
+            model_name="facebook/w2v-bert-2.0",
+            batch_size=1,
+            val_batch_size=1,
+            accumulate_grad_batches=1,
+            num_workers=0,
+            lr=1e-4,
+            num_epochs=2,
+            batches_per_epoch=20,
+            val_check_interval=0.25,
+            limit_val_batches=4,
+            save_top_k=2,
+            save_last=True,
+            save_weights_only=False,
+            ckpt_path=str(exp_dir / "checkpoints" / "last.ckpt"),
+            streaming=True,
+            load_dataset_fn=fake_load_dataset,
+            local_files_only=True,
+            accelerator="cpu",
+            devices=2,
+        )
+        if trainer2.is_global_zero:
+            assert trainer2.global_step == 40, f"expected 40 got {{trainer2.global_step}}"
+            assert val_steps_resumed == [25, 30, 35, 40], f"expected [25, 30, 35, 40] got {{val_steps_resumed}}"
+print("DDP_SMOKE_OK")
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDOUT:\\n{proc.stdout}\\nSTDERR:\\n{proc.stderr}"
+    assert "DDP_SMOKE_OK" in proc.stdout

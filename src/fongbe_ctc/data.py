@@ -270,6 +270,7 @@ class _CTCPreparedIterableDataset(IterableDataset):
         uncertain_outlier_sigma: float | None = 2.0,
         global_outlier_sigma: float | None = None,
         outlier_calib_size: int = 512,
+        cycle: bool = False,
     ):
         super().__init__()
         self.dataset = dataset
@@ -278,6 +279,8 @@ class _CTCPreparedIterableDataset(IterableDataset):
         self.min_duration = float(min_duration)
         self.max_duration = float(max_duration)
         self.include_rare_tones = bool(include_rare_tones)
+        self.cycle = bool(cycle)
+        self._pass = 0
         self._unc_filter = (
             StreamingTokenRateFilter(
                 sigma=float(uncertain_outlier_sigma),
@@ -300,13 +303,23 @@ class _CTCPreparedIterableDataset(IterableDataset):
         )
 
     def state_dict(self) -> dict[str, Any]:
-        return self.dataset.state_dict() if hasattr(self.dataset, "state_dict") else {}
+        hf_state = self.dataset.state_dict() if hasattr(self.dataset, "state_dict") else {}
+        return {"pass": self._pass, "hf_state": hf_state}
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        if state_dict and hasattr(self.dataset, "load_state_dict"):
-            self.dataset.load_state_dict(state_dict)
+        if not isinstance(state_dict, dict):
+            return
+        if "hf_state" in state_dict:
+            self._pass = int(state_dict.get("pass", 0))
+            hf_state = state_dict["hf_state"]
+        else:
+            hf_state = state_dict
+            self._pass = int(hf_state.get("epoch", 0)) if isinstance(hf_state, dict) else 0
+        if hf_state and hasattr(self.dataset, "load_state_dict"):
+            self.dataset.load_state_dict(hf_state)
 
     def set_epoch(self, epoch: int) -> None:
+        self._pass = int(epoch)
         if hasattr(self.dataset, "set_epoch"):
             self.dataset.set_epoch(epoch)
 
@@ -344,22 +357,42 @@ class _CTCPreparedIterableDataset(IterableDataset):
         )
 
     def __iter__(self):
-        for sample in self.dataset:
-            parsed = self._to_item(sample)
-            if parsed is None:
-                continue
-            item, _, is_unc = parsed
-            if is_unc and self._unc_filter is not None:
-                yield from self._unc_filter.push(item)
-            elif not is_unc and self._global_filter is not None:
-                yield from self._global_filter.push(item)
-            else:
-                yield item
+        while True:
+            yielded_any = False
+            for sample in self.dataset:
+                parsed = self._to_item(sample)
+                if parsed is None:
+                    continue
+                item, _, is_unc = parsed
+                if is_unc and self._unc_filter is not None:
+                    for out in self._unc_filter.push(item):
+                        yielded_any = True
+                        yield out
+                elif not is_unc and self._global_filter is not None:
+                    for out in self._global_filter.push(item):
+                        yielded_any = True
+                        yield out
+                else:
+                    yielded_any = True
+                    yield item
 
-        if self._unc_filter is not None:
-            yield from self._unc_filter.flush()
-        if self._global_filter is not None:
-            yield from self._global_filter.flush()
+            if self._unc_filter is not None:
+                for out in self._unc_filter.flush():
+                    yielded_any = True
+                    yield out
+            if self._global_filter is not None:
+                for out in self._global_filter.flush():
+                    yielded_any = True
+                    yield out
+
+            if not self.cycle or not yielded_any:
+                break
+
+            self._pass += 1
+            if hasattr(self.dataset, "_starting_state_dict"):
+                self.dataset._starting_state_dict = None
+            if hasattr(self.dataset, "set_epoch"):
+                self.dataset.set_epoch(self._pass)
 
 
 class FongbeCTCDataModule(pl.LightningDataModule):
@@ -505,6 +538,7 @@ class FongbeCTCDataModule(pl.LightningDataModule):
                     include_rare_tones=self.include_rare_tones,
                     uncertain_outlier_sigma=self.uncertain_outlier_sigma,
                     global_outlier_sigma=self.global_outlier_sigma,
+                    cycle=True,
                 )
             else:
                 if hasattr(train_raw, "shuffle"):

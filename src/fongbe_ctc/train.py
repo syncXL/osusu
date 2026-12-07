@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import Future, ThreadPoolExecutor
 import datetime
-import gc
 import logging
 from pathlib import Path
 import re
+import sys
 from typing import Any, Mapping, Sequence
 
 import lightning.pytorch as pl
@@ -20,6 +19,12 @@ import torch
 
 from fongbe.callbacks.lr_fast_forward import FastForwardLRSchedulerCallback
 from fongbe.callbacks.stream_callback import HFStreamCheckpointCallback, HFStreamingEpochCallback
+from fongbe_ctc.callbacks import (
+    AsyncHFHubUploadCallback,
+    HFCheckpointSyncCallback,
+    PlainTextLoggingCallback,
+    _format_elapsed,
+)
 from fongbe_ctc.data import FongbeCTCDataModule
 from fongbe_ctc.model import FongbeCTCLightningModule
 
@@ -72,92 +77,23 @@ def load_ctc_weights_from_ckpt(
     return list(incompatible.missing_keys), list(incompatible.unexpected_keys)
 
 
-class AsyncHFHubUploadCallback(pl.Callback):
-    """Non-blocking rank-0 HF Hub uploader for weights-only checkpoints and TensorBoard logs."""
-
-    def __init__(
-        self,
-        repo_id: str | None,
-        exp_dir: str | Path,
-        *,
-        path_in_repo: str = "ctc",
-        upload_on_val: bool = True,
-        upload_every_n_val_checks: int = 1,
-        upload_every_n_epochs: int = 1,
-    ):
-        super().__init__()
-        self.repo_id = repo_id
-        self.exp_dir = Path(exp_dir)
-        self.path_in_repo = path_in_repo
-        self.upload_on_val = bool(upload_on_val)
-        self.upload_every_n_val_checks = max(1, int(upload_every_n_val_checks))
-        self.upload_every_n_epochs = max(1, int(upload_every_n_epochs))
-        self._val_checks = 0
-        self._executor: ThreadPoolExecutor | None = None
-        self._active_future: Future | None = None
-        self._api = None
-
-    def _get_api(self):
-        if self._api is None:
-            from huggingface_hub import HfApi
-
-            self._api = HfApi()
-        return self._api
-
-    def _upload_sync(self) -> None:
-        if not self.repo_id or not self.exp_dir.exists():
-            return
-        gc.collect()
-        try:
-            self._get_api().upload_folder(
-                folder_path=str(self.exp_dir),
-                repo_id=self.repo_id,
-                repo_type="model",
-                path_in_repo=self.path_in_repo or None,
-                ignore_patterns=["*.tmp", "*-unfinished*"],
-                delete_patterns=["checkpoints/*.ckpt"],
-            )
-            logger.info("HF Hub upload completed for '%s' -> '%s/%s'.", self.exp_dir, self.repo_id, self.path_in_repo)
-        except Exception as exc:
-            logger.warning("HF Hub upload skipped/failed for '%s': %s", self.exp_dir, exc)
-
-    def _trigger_upload(self, trainer: pl.Trainer, *, blocking: bool = False) -> None:
-        if not self.repo_id or not getattr(trainer, "is_global_zero", True) or not self.exp_dir.exists():
-            return
-        if blocking:
-            if self._active_future is not None and not self._active_future.done():
-                try:
-                    self._active_future.result()
-                except Exception:
-                    pass
-            self._upload_sync()
-            return
-
-        if self._active_future is not None and not self._active_future.done():
-            return
-        if self._executor is None:
-            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ctc-hf-upload")
-        self._active_future = self._executor.submit(self._upload_sync)
-
-    def on_validation_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
-        del pl_module
-        if not self.upload_on_val or getattr(trainer, "sanity_checking", False):
-            return
-        self._val_checks += 1
-        if self._val_checks % self.upload_every_n_val_checks == 0:
-            self._trigger_upload(trainer, blocking=False)
-
-    def on_train_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
-        del pl_module
-        if (int(getattr(trainer, "current_epoch", 0)) + 1) % self.upload_every_n_epochs == 0:
-            self._trigger_upload(trainer, blocking=False)
-
-    def on_train_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
-        del pl_module
-        self._trigger_upload(trainer, blocking=True)
-        if self._executor is not None:
-            self._executor.shutdown(wait=True)
-            self._executor = None
+def compute_batches_per_epoch(
+    *,
+    dataset_size: int | None = None,
+    dataset_hours: float | None = None,
+    batch_size: int = 4,
+    world_size: int = 1,
+    avg_sample_duration: float = 9.0,
+) -> int | None:
+    """Compute per-rank micro-batches per virtual epoch from sample count or total audio hours."""
+    if dataset_size is not None:
+        total_samples = max(1, int(dataset_size))
+    elif dataset_hours is not None:
+        total_samples = max(1, int(round((float(dataset_hours) * 3600.0) / max(0.5, float(avg_sample_duration)))))
+    else:
+        return None
+    global_micro_batch = max(1, int(batch_size)) * max(1, int(world_size))
+    return max(1, total_samples // global_micro_batch)
 
 
 def build_ctc_trainer_and_model(
@@ -191,13 +127,22 @@ def build_ctc_trainer_and_model(
     freeze_feature_encoder: bool = False,
     use_8bit_adam: bool = False,
     max_epochs: int = 10,
+    num_epochs: int | None = None,
     max_steps: int | None = None,
+    batches_per_epoch: int | None = None,
     steps_per_epoch: int | None = None,
-    val_check_interval: float | int = 0.5,
-    limit_val_batches: int | float | None = None,
-    log_every_n_steps: int = 25,
-    save_top_k: int = 3,
+    dataset_size: int | None = None,
+    dataset_hours: float | None = None,
+    avg_sample_duration: float = 9.0,
+    val_check_interval: float | int = 0.25,
+    limit_val_batches: int | float | None = 200,
+    log_every_n_steps: int = 50,
+    enable_progress_bar: bool | None = None,
+    save_top_k: int = 2,
+    save_last: bool = True,
+    save_weights_only: bool = False,
     init_from_ckpt: str | Path | None = None,
+    ckpt_path: str | Path | None = None,
     resume_from_step: int | None = None,
     mini_warmup_steps: int = 100,
     min_duration: float = 0.3,
@@ -233,7 +178,7 @@ def build_ctc_trainer_and_model(
     resolved_precision = precision or ("16-mixed" if resolved_accel == "gpu" else "32-true")
     strategy: Any = (
         DDPStrategy(find_unused_parameters=True, timeout=datetime.timedelta(minutes=20))
-        if num_devices > 1 and resolved_accel == "gpu"
+        if num_devices > 1 and resolved_accel in {"gpu", "cpu"}
         else "auto"
     )
 
@@ -264,23 +209,50 @@ def build_ctc_trainer_and_model(
     resolved_resume_step = (
         max(0, int(resume_from_step))
         if resume_from_step is not None
-        else parse_step_from_ckpt(init_from_ckpt)
+        else (parse_step_from_ckpt(init_from_ckpt) if ckpt_path is None else 0)
     )
 
+    resolved_epochs = max(1, int(num_epochs if num_epochs is not None else max_epochs))
+    resolved_batches_per_epoch = (
+        max(1, int(batches_per_epoch))
+        if batches_per_epoch is not None
+        else compute_batches_per_epoch(
+            dataset_size=dataset_size,
+            dataset_hours=dataset_hours,
+            batch_size=int(batch_size),
+            world_size=max(1, num_devices),
+            avg_sample_duration=avg_sample_duration,
+        )
+    )
+    resolved_steps_per_epoch: int | None = None
+    if steps_per_epoch is not None:
+        resolved_steps_per_epoch = max(1, int(steps_per_epoch))
+        if resolved_batches_per_epoch is None:
+            resolved_batches_per_epoch = resolved_steps_per_epoch * max(1, int(accumulate_grad_batches))
+    elif resolved_batches_per_epoch is not None:
+        resolved_steps_per_epoch = max(1, resolved_batches_per_epoch // max(1, int(accumulate_grad_batches)))
+
     resolved_max_steps = int(max_steps) if max_steps is not None else -1
-    if resolved_max_steps <= 0 and steps_per_epoch is not None:
-        resolved_max_steps = int(max_epochs) * int(steps_per_epoch)
+    if resolved_max_steps <= 0 and resolved_steps_per_epoch is not None:
+        resolved_max_steps = resolved_epochs * resolved_steps_per_epoch
+
+    limit_train_batches: int | None = None
+    if streaming and train_records is None and resolved_steps_per_epoch is not None:
+        limit_train_batches = int(resolved_steps_per_epoch) * max(1, int(accumulate_grad_batches))
+    elif batches_per_epoch is not None and resolved_steps_per_epoch is not None:
+        limit_train_batches = int(resolved_steps_per_epoch) * max(1, int(accumulate_grad_batches))
 
     resolved_val_check: float | int = val_check_interval
-    limit_train_batches: int | None = None
-    if streaming and train_records is None:
-        if steps_per_epoch is not None:
-            limit_train_batches = int(steps_per_epoch) * int(accumulate_grad_batches)
-            if isinstance(val_check_interval, float) and 0.0 < val_check_interval <= 1.0:
-                resolved_val_check = max(1, int(round(val_check_interval * limit_train_batches)))
-        elif isinstance(val_check_interval, float) and 0.0 < val_check_interval <= 1.0 and resolved_max_steps > 0:
-            approx_spe = max(1, resolved_max_steps // max(1, int(max_epochs)))
-            resolved_val_check = max(1, int(round(val_check_interval * approx_spe * int(accumulate_grad_batches))))
+    if isinstance(val_check_interval, float) and 0.0 < val_check_interval <= 1.0:
+        basis_batches = limit_train_batches if limit_train_batches is not None else resolved_batches_per_epoch
+        if basis_batches is not None:
+            if abs(val_check_interval - 0.25) < 1e-9:
+                resolved_val_check = max(1, int(basis_batches) // 4)
+            else:
+                resolved_val_check = max(1, int(round(val_check_interval * int(basis_batches))))
+        elif streaming and train_records is None and resolved_max_steps > 0:
+            approx_spe = max(1, resolved_max_steps // resolved_epochs)
+            resolved_val_check = max(1, int(round(val_check_interval * approx_spe * max(1, int(accumulate_grad_batches)))))
 
     lit_model = FongbeCTCLightningModule(
         tokenizer=datamodule.tokenizer,
@@ -303,7 +275,7 @@ def build_ctc_trainer_and_model(
         local_files_only=local_files_only,
     )
 
-    if init_from_ckpt:
+    if init_from_ckpt and ckpt_path is None:
         load_ctc_weights_from_ckpt(lit_model, init_from_ckpt)
 
     ckpt_cb = ModelCheckpoint(
@@ -311,42 +283,38 @@ def build_ctc_trainer_and_model(
         filename=f"{run_name}--{{val_wer:.4f}}-{{step}}",
         monitor="val_wer",
         mode="min",
-        save_weights_only=True,
-        save_last=False,
+        save_weights_only=bool(save_weights_only),
+        save_last=bool(save_last),
         save_top_k=int(save_top_k),
+        save_on_train_epoch_end=False,
+        enable_version_counter=False,
     )
 
     callbacks: list[pl.Callback] = [
         ckpt_cb,
         LearningRateMonitor(logging_interval="step"),
+        PlainTextLoggingCallback(log_every_n_steps=int(log_every_n_steps)),
     ]
     if streaming:
         callbacks.extend([HFStreamCheckpointCallback(), HFStreamingEpochCallback()])
     if resolved_resume_step > 0:
         callbacks.insert(0, FastForwardLRSchedulerCallback(resume_from_step=resolved_resume_step))
-    if repo_id:
-        callbacks.append(
-            AsyncHFHubUploadCallback(
-                repo_id=repo_id,
-                exp_dir=exp_path,
-                path_in_repo=path_in_repo,
-                upload_on_val=upload_on_val,
-            )
-        )
 
     tb_logger = TensorBoardLogger(save_dir=str(exp_path), name="", version="")
+    resolved_progress_bar = bool(enable_progress_bar) if enable_progress_bar is not None else False
 
     trainer_kwargs: dict[str, Any] = {
         "accelerator": resolved_accel,
         "devices": resolved_devices,
         "strategy": strategy,
         "precision": resolved_precision,
-        "max_epochs": int(max_epochs),
+        "max_epochs": resolved_epochs,
         "max_steps": resolved_max_steps,
         "accumulate_grad_batches": int(accumulate_grad_batches),
         "gradient_clip_val": 1.0,
         "val_check_interval": resolved_val_check,
         "log_every_n_steps": int(log_every_n_steps),
+        "enable_progress_bar": resolved_progress_bar,
         "num_sanity_val_steps": 0,
         "logger": tb_logger,
         "callbacks": callbacks,
@@ -357,13 +325,41 @@ def build_ctc_trainer_and_model(
         trainer_kwargs["limit_val_batches"] = limit_val_batches
 
     trainer = Trainer(**trainer_kwargs)
+    # Append after Trainer.__init__ so Lightning's _reorder_callbacks does not move ModelCheckpoint after the uploader.
+    if repo_id and isinstance(getattr(trainer, "callbacks", None), list):
+        trainer.callbacks.append(
+            HFCheckpointSyncCallback(
+                repo_id=repo_id,
+                exp_dir=exp_path,
+                path_in_repo=path_in_repo,
+                upload_on_val=upload_on_val,
+            )
+        )
     return trainer, lit_model, datamodule
 
 
-def train_ctc(**kwargs: Any) -> tuple[Trainer, FongbeCTCLightningModule]:
+def train_ctc(*, ckpt_path: str | Path | None = None, **kwargs: Any) -> tuple[Trainer, FongbeCTCLightningModule]:
     """Build and execute a CTC training run, returning ``(trainer, lit_model)``."""
-    trainer, lit_model, datamodule = build_ctc_trainer_and_model(**kwargs)
-    trainer.fit(lit_model, datamodule=datamodule)
+    trainer, lit_model, datamodule = build_ctc_trainer_and_model(ckpt_path=ckpt_path, **kwargs)
+    resolved_ckpt_path = str(ckpt_path) if ckpt_path else None
+    if resolved_ckpt_path:
+        payload = torch.load(resolved_ckpt_path, map_location="cpu", weights_only=False)
+        has_opt_state = isinstance(payload, Mapping) and bool(payload.get("optimizer_states"))
+        if not has_opt_state:
+            logger.warning(
+                "Checkpoint '%s' lacks optimizer_states (weights-only); loading weights + fast-forwarding step.",
+                resolved_ckpt_path,
+            )
+            load_ctc_weights_from_ckpt(lit_model, resolved_ckpt_path)
+            step = parse_step_from_ckpt(resolved_ckpt_path)
+            if step > 0:
+                lit_model.resume_from_step = step
+                if isinstance(getattr(trainer, "callbacks", None), list) and not any(
+                    isinstance(cb, FastForwardLRSchedulerCallback) for cb in trainer.callbacks
+                ):
+                    trainer.callbacks.insert(0, FastForwardLRSchedulerCallback(resume_from_step=step))
+            resolved_ckpt_path = None
+    trainer.fit(lit_model, datamodule=datamodule, ckpt_path=resolved_ckpt_path)
     return trainer, lit_model
 
 
@@ -403,10 +399,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--freeze-feature-encoder", action="store_true")
     parser.add_argument("--use-8bit-adam", action="store_true")
     parser.add_argument("--max-epochs", type=int, default=10)
+    parser.add_argument("--num-epochs", type=int, default=None, help="Alias for --max-epochs in step-driven loops.")
     parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--batches-per-epoch", type=int, default=None)
     parser.add_argument("--steps-per-epoch", type=int, default=None)
-    parser.add_argument("--val-check-interval", type=_parse_val_check_interval, default=0.5)
+    parser.add_argument("--dataset-size", type=int, default=None, help="Total training utterances for batches_per_epoch.")
+    parser.add_argument("--dataset-hours", type=float, default=None, help="Total training hours for batches_per_epoch.")
+    parser.add_argument("--avg-sample-duration", type=float, default=9.0)
+    parser.add_argument("--val-check-interval", type=_parse_val_check_interval, default=0.25)
+    parser.add_argument("--limit-val-batches", type=int, default=200)
+    parser.add_argument("--log-every-n-steps", type=int, default=50)
+    parser.add_argument("--save-top-k", type=int, default=2)
+    parser.add_argument("--no-save-last", action="store_true")
+    parser.add_argument("--save-weights-only", action="store_true")
+    parser.add_argument("--no-progress-bar", action="store_true", help="Disable tqdm progress bar (disabled by default).")
+    parser.add_argument("--progress-bar", action="store_true", help="Enable interactive progress bar when attached to a TTY.")
     parser.add_argument("--init-from-ckpt", default=None)
+    parser.add_argument("--ckpt-path", default=None, help="Full .ckpt path (e.g. last.ckpt) to resume training cleanly.")
     parser.add_argument("--resume-from-step", type=int, default=None)
     parser.add_argument("--mini-warmup-steps", type=int, default=100)
     parser.add_argument("--max-duration", type=float, default=45.0)
@@ -444,10 +453,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         freeze_feature_encoder=args.freeze_feature_encoder,
         use_8bit_adam=args.use_8bit_adam,
         max_epochs=args.max_epochs,
+        num_epochs=args.num_epochs,
         max_steps=args.max_steps,
+        batches_per_epoch=args.batches_per_epoch,
         steps_per_epoch=args.steps_per_epoch,
+        dataset_size=args.dataset_size,
+        dataset_hours=args.dataset_hours,
+        avg_sample_duration=args.avg_sample_duration,
         val_check_interval=args.val_check_interval,
+        limit_val_batches=args.limit_val_batches,
+        log_every_n_steps=args.log_every_n_steps,
+        save_top_k=args.save_top_k,
+        save_last=not args.no_save_last,
+        save_weights_only=args.save_weights_only,
+        enable_progress_bar=False if args.no_progress_bar else (bool(sys.stdout.isatty()) if args.progress_bar else False),
         init_from_ckpt=args.init_from_ckpt,
+        ckpt_path=args.ckpt_path,
         resume_from_step=args.resume_from_step,
         mini_warmup_steps=args.mini_warmup_steps,
         max_duration=args.max_duration,
