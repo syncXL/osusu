@@ -235,6 +235,12 @@ class FongbeCTCLightningModule(pl.LightningModule):
         self._val_preds: list[str] = []
         self._val_losses: list[float] = []
 
+        # Ensure training=True after HF from_pretrained() (which defaults to eval mode).
+        self.model.train()
+
+    def on_train_epoch_start(self) -> None:
+        self.model.train()
+
     def _find_encoder_layers(self):
         for backbone_attr in ("wav2vec2_bert", "wav2vec2", "hubert", "model"):
             backbone = getattr(self.model, backbone_attr, None)

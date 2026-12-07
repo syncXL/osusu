@@ -326,6 +326,7 @@ def test_ctc_1_batch_smoke_save_weights_only_and_resume_global_step(tmp_path, ca
             accelerator="cpu",
             devices=1,
         )
+        assert lit_model.model.training is True
         assert lit_model.model.is_gradient_checkpointing is True
         assert lit_model.model.wav2vec2_bert.encoder.layers[0].gradient_checkpointing is True
         assert all(layer.gradient_checkpointing is True for layer in lit_model.model.wav2vec2_bert.encoder.layers)
