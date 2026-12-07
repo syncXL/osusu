@@ -263,7 +263,7 @@ def test_ctc_datamodule_collator_w2v_bert_and_omniasr(tmp_path):
     assert (batch_omni["labels"] == -100).any()
 
 
-def test_ctc_1_batch_smoke_save_weights_only_and_resume_global_step(tmp_path):
+def test_ctc_1_batch_smoke_save_weights_only_and_resume_global_step(tmp_path, capsys):
     assert parse_step_from_ckpt("w2v-bert-2.0-fongbe-ctc--val_wer=0.1234-step=400.ckpt") == 400
     assert parse_step_from_ckpt(None) == 0
 
@@ -326,6 +326,7 @@ def test_ctc_1_batch_smoke_save_weights_only_and_resume_global_step(tmp_path):
             accelerator="cpu",
             devices=1,
         )
+        assert lit_model.model.is_gradient_checkpointing is True
         trainer.fit(lit_model, datamodule=dm)
 
     assert torch.isfinite(trainer.callback_metrics["train_loss"])
@@ -389,3 +390,22 @@ def test_ctc_1_batch_smoke_save_weights_only_and_resume_global_step(tmp_path):
     assert lit2.resume_from_step == 400
     trainer2.fit(lit2, datamodule=dm2)
     assert trainer2.global_step == 402
+    assert "FongbeCTCLightningModule is_gradient_checkpointing=True" in capsys.readouterr().out
+
+    # Verify multi-GPU DDP config sets find_unused_parameters=True (masked_spec_embed safety)
+    with patch("fongbe_ctc.train.Trainer", return_value=MagicMock()) as mock_ddp_trainer:
+        build_ctc_trainer_and_model(
+            vocab_dir=vocab_dir,
+            exp_dir=tmp_path / "exp_ddp_check",
+            repo_id=None,
+            model=Wav2Vec2BertForCTC(tiny_cfg),
+            model_name="facebook/w2v-bert-2.0",
+            streaming=False,
+            train_records=train_records,
+            val_records=val_records,
+            local_files_only=True,
+            accelerator="gpu",
+            devices=2,
+        )
+    ddp_strategy = mock_ddp_trainer.call_args.kwargs["strategy"]
+    assert ddp_strategy._ddp_kwargs["find_unused_parameters"] is True

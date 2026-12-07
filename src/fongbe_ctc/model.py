@@ -202,6 +202,10 @@ class FongbeCTCLightningModule(pl.LightningModule):
             except TypeError:
                 self.model.gradient_checkpointing_enable()
 
+        is_gc = bool(getattr(self.model, "is_gradient_checkpointing", False))
+        logger.info("FongbeCTCLightningModule is_gradient_checkpointing=%s", is_gc)
+        print(f"FongbeCTCLightningModule is_gradient_checkpointing={is_gc}", flush=True)
+
         self._val_refs: list[str] = []
         self._val_preds: list[str] = []
         self._val_losses: list[float] = []
