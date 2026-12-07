@@ -327,6 +327,8 @@ def test_ctc_1_batch_smoke_save_weights_only_and_resume_global_step(tmp_path, ca
             devices=1,
         )
         assert lit_model.model.is_gradient_checkpointing is True
+        assert lit_model.model.wav2vec2_bert.encoder.layers[0].gradient_checkpointing is True
+        assert all(layer.gradient_checkpointing is True for layer in lit_model.model.wav2vec2_bert.encoder.layers)
         trainer.fit(lit_model, datamodule=dm)
 
     assert torch.isfinite(trainer.callback_metrics["train_loss"])
@@ -390,7 +392,9 @@ def test_ctc_1_batch_smoke_save_weights_only_and_resume_global_step(tmp_path, ca
     assert lit2.resume_from_step == 400
     trainer2.fit(lit2, datamodule=dm2)
     assert trainer2.global_step == 402
-    assert "FongbeCTCLightningModule is_gradient_checkpointing=True" in capsys.readouterr().out
+    captured_stdout = capsys.readouterr().out
+    assert "FongbeCTCLightningModule is_gradient_checkpointing=True" in captured_stdout
+    assert "Checkpointed layers: 2" in captured_stdout
 
     # Verify multi-GPU DDP config sets find_unused_parameters=True (masked_spec_embed safety)
     with patch("fongbe_ctc.train.Trainer", return_value=MagicMock()) as mock_ddp_trainer:

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 from typing import Any
 
 import lightning.pytorch as pl
 import torch
 import torch.distributed as dist
+import torch.utils.checkpoint
 from transformers import AutoConfig, AutoModelForCTC, Wav2Vec2BertForCTC, Wav2Vec2CTCTokenizer
 
 from fongbe.evaluation.metrics import compute_all_metrics
@@ -194,21 +196,54 @@ class FongbeCTCLightningModule(pl.LightningModule):
                 local_files_only=local_files_only,
             )
 
-        if gradient_checkpointing and hasattr(self.model, "gradient_checkpointing_enable"):
-            try:
-                self.model.gradient_checkpointing_enable(
-                    gradient_checkpointing_kwargs={"use_reentrant": False}
-                )
-            except TypeError:
-                self.model.gradient_checkpointing_enable()
+        checkpointed_modules = 0
+        if gradient_checkpointing:
+            if hasattr(self.model, "gradient_checkpointing_enable"):
+                try:
+                    self.model.gradient_checkpointing_enable(
+                        gradient_checkpointing_kwargs={"use_reentrant": False}
+                    )
+                except TypeError:
+                    self.model.gradient_checkpointing_enable()
 
-        is_gc = bool(getattr(self.model, "is_gradient_checkpointing", False))
-        logger.info("FongbeCTCLightningModule is_gradient_checkpointing=%s", is_gc)
-        print(f"FongbeCTCLightningModule is_gradient_checkpointing={is_gc}", flush=True)
+            ckpt_func = functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=False)
+            for module in self.model.modules():
+                if hasattr(module, "gradient_checkpointing"):
+                    module.gradient_checkpointing = True
+                    module._gradient_checkpointing_func = ckpt_func
+                    checkpointed_modules += 1
+
+        encoder_layers = self._find_encoder_layers()
+        checkpointed_layers = (
+            sum(1 for layer in encoder_layers if getattr(layer, "gradient_checkpointing", False))
+            if encoder_layers is not None
+            else checkpointed_modules
+        )
+        is_gc = bool(getattr(self.model, "is_gradient_checkpointing", False) or checkpointed_layers > 0)
+        logger.info(
+            "FongbeCTCLightningModule is_gradient_checkpointing=%s | Checkpointed layers: %d (modules=%d)",
+            is_gc,
+            checkpointed_layers,
+            checkpointed_modules,
+        )
+        print(
+            f"FongbeCTCLightningModule is_gradient_checkpointing={is_gc} | Checkpointed layers: {checkpointed_layers}",
+            flush=True,
+        )
 
         self._val_refs: list[str] = []
         self._val_preds: list[str] = []
         self._val_losses: list[float] = []
+
+    def _find_encoder_layers(self):
+        for backbone_attr in ("wav2vec2_bert", "wav2vec2", "hubert", "model"):
+            backbone = getattr(self.model, backbone_attr, None)
+            enc = getattr(backbone, "encoder", None) if backbone is not None else None
+            layers = getattr(enc, "layers", None) if enc is not None else None
+            if layers is not None:
+                return layers
+        enc = getattr(self.model, "encoder", None)
+        return getattr(enc, "layers", None) if enc is not None else None
 
     def forward(self, **inputs: torch.Tensor):
         model_inputs = {
