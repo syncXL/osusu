@@ -113,6 +113,10 @@ def _load_hf_ctc_model(
         cfg.mask_time_prob = float(mask_time_prob)
     if hasattr(cfg, "mask_feature_prob"):
         cfg.mask_feature_prob = float(mask_feature_prob)
+    if hasattr(cfg, "layerdrop"):
+        cfg.layerdrop = 0.0
+    if hasattr(cfg, "final_dropout"):
+        cfg.final_dropout = 0.0
     if hasattr(cfg, "use_cache"):
         cfg.use_cache = False
 
@@ -315,7 +319,24 @@ class FongbeCTCLightningModule(pl.LightningModule):
         self.log("val_tone_error_rate", metrics["tone_error_rate"], prog_bar=False, sync_dist=False)
 
     def configure_optimizers(self):
-        params = [p for p in self.model.parameters() if p.requires_grad]
+        base_params: list[torch.nn.Parameter] = []
+        head_params: list[torch.nn.Parameter] = []
+        for name, param in self.model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if name.startswith("lm_head.") or ".lm_head." in name:
+                head_params.append(param)
+            else:
+                base_params.append(param)
+
+        param_groups: list[dict[str, Any]] = []
+        if base_params:
+            param_groups.append({"params": base_params, "lr": self.lr, "weight_decay": self.weight_decay})
+        if head_params:
+            param_groups.append({"params": head_params, "lr": self.lr * 5.0, "weight_decay": self.weight_decay})
+        if not param_groups:
+            param_groups = [{"params": [], "lr": self.lr, "weight_decay": self.weight_decay}]
+
         if self.use_8bit_adam:
             try:
                 from bitsandbytes.optim import AdamW8bit
@@ -323,9 +344,9 @@ class FongbeCTCLightningModule(pl.LightningModule):
                 raise ImportError(
                     "--use-8bit-adam requires 'bitsandbytes' to be installed."
                 ) from exc
-            optimizer = AdamW8bit(params, lr=self.lr, weight_decay=self.weight_decay)
+            optimizer = AdamW8bit(param_groups, lr=self.lr, weight_decay=self.weight_decay)
         else:
-            optimizer = torch.optim.AdamW(params, lr=self.lr, weight_decay=self.weight_decay)
+            optimizer = torch.optim.AdamW(param_groups, lr=self.lr, weight_decay=self.weight_decay)
 
         resolved_total = self.total_steps
         if resolved_total is None and getattr(self, "_trainer", None) is not None:

@@ -476,7 +476,7 @@ class FongbeCTCDataModule(pl.LightningDataModule):
             ds = self.load_dataset_fn(self.dataset_id, self.dataset_config, split=split, streaming=streaming)
         else:
             ds = self.load_dataset_fn(self.dataset_id, split=split, streaming=streaming)
-        if hasattr(ds, "cast_column"):
+        if hasattr(ds, "cast_column") and getattr(ds, "features", None) is not None and "audio" in ds.features:
             ds = ds.cast_column("audio", Audio(decode=False))
         return ds
 

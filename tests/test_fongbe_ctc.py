@@ -344,8 +344,9 @@ def test_ctc_1_batch_smoke_save_weights_only_and_resume_global_step(tmp_path, ca
     assert "val_cer" in trainer.callback_metrics
     assert "val_zindi_w_wer" in trainer.callback_metrics
     assert trainer.progress_bar_callback is None
-    cb_types = [type(cb) for cb in trainer.callbacks]
-    assert cb_types.index(ModelCheckpoint) < cb_types.index(AsyncHFHubUploadCallback)
+    ckpt_idx = next(i for i, cb in enumerate(trainer.callbacks) if isinstance(cb, ModelCheckpoint))
+    upload_idx = next(i for i, cb in enumerate(trainer.callbacks) if isinstance(cb, AsyncHFHubUploadCallback))
+    assert ckpt_idx < upload_idx
     mock_api.upload_folder.assert_called()
     assert mock_api.upload_folder.call_args.kwargs["folder_path"] == str(exp_dir)
     assert mock_api.upload_folder.call_args.kwargs["delete_patterns"] == ["checkpoints/*.ckpt"]
@@ -778,3 +779,76 @@ print("DDP_SMOKE_OK")
     proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"STDOUT:\\n{proc.stdout}\\nSTDERR:\\n{proc.stderr}"
     assert "DDP_SMOKE_OK" in proc.stdout
+
+
+def test_layerdrop_zero_differential_lm_head_lr_and_safe_delete_patterns(tmp_path):
+    vocab_dir = tmp_path / "vocab_lr"
+    vocab, processor = build_and_save_vocab(vocab_dir, texts=["un nɔ́ à ɖu nǔ"])
+
+    cfg_with_drop = Wav2Vec2BertConfig(
+        vocab_size=len(vocab),
+        pad_token_id=vocab["[PAD]"],
+        hidden_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        intermediate_size=32,
+        conv_kernel_size=3,
+        add_adapter=True,
+        adapter_kernel_size=3,
+        adapter_stride=2,
+        num_adapter_layers=1,
+        layerdrop=0.1,
+        final_dropout=0.1,
+    )
+    with (
+        patch("fongbe_ctc.model.AutoConfig.from_pretrained", return_value=cfg_with_drop),
+        patch(
+            "fongbe_ctc.model.Wav2Vec2BertForCTC.from_pretrained",
+            side_effect=lambda *a, **k: Wav2Vec2BertForCTC(k["config"]),
+        ),
+    ):
+        loaded = _load_hf_ctc_model("facebook/w2v-bert-2.0", tokenizer=processor.tokenizer, local_files_only=True)
+    assert loaded.config.layerdrop == 0.0
+    assert loaded.config.final_dropout == 0.0
+
+    lit = FongbeCTCLightningModule(
+        tokenizer=processor.tokenizer,
+        model=loaded,
+        lr=5e-5,
+        weight_decay=1e-3,
+        total_steps=100,
+        gradient_checkpointing=False,
+    )
+    opt_cfg = lit.configure_optimizers()
+    opt = opt_cfg["optimizer"]
+    sched = opt_cfg["lr_scheduler"]["scheduler"]
+
+    assert len(opt.param_groups) == 2
+    head_ids = {id(p) for p in lit.model.lm_head.parameters()}
+    base_group, head_group = opt.param_groups
+    assert all(id(p) not in head_ids for p in base_group["params"])
+    assert {id(p) for p in head_group["params"]} == head_ids
+    assert base_group["lr"] == pytest.approx(5e-5)
+    assert head_group["lr"] == pytest.approx(2.5e-4)
+    assert base_group["weight_decay"] == pytest.approx(1e-3)
+    assert head_group["weight_decay"] == pytest.approx(1e-3)
+
+    # Verify TriStageLRScheduler preserves 5x ratio across steps
+    opt.step()
+    sched.step()
+    assert opt.param_groups[1]["lr"] == pytest.approx(opt.param_groups[0]["lr"] * 5.0)
+
+    # Verify _upload_sync does not wipe remote checkpoints when local checkpoints/ is empty
+    exp_dir = tmp_path / "exp_safe_del"
+    ckpt_dir = exp_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    mock_api = MagicMock()
+    sync_cb = HFCheckpointSyncCallback(repo_id="org/repo", exp_dir=exp_dir, path_in_repo="ctc")
+    sync_cb._api = mock_api
+
+    sync_cb._upload_sync()
+    assert mock_api.upload_folder.call_args.kwargs["delete_patterns"] is None
+
+    (ckpt_dir / "last.ckpt").write_bytes(b"ckpt")
+    sync_cb._upload_sync()
+    assert mock_api.upload_folder.call_args.kwargs["delete_patterns"] == ["checkpoints/*.ckpt"]

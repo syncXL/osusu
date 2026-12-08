@@ -23,6 +23,7 @@ from fongbe_ctc.callbacks import (
     AsyncHFHubUploadCallback,
     HFCheckpointSyncCallback,
     PlainTextLoggingCallback,
+    StepLastModelCheckpoint,
     _format_elapsed,
 )
 from fongbe_ctc.data import FongbeCTCDataModule
@@ -278,7 +279,7 @@ def build_ctc_trainer_and_model(
     if init_from_ckpt and ckpt_path is None:
         load_ctc_weights_from_ckpt(lit_model, init_from_ckpt)
 
-    ckpt_cb = ModelCheckpoint(
+    ckpt_cb = StepLastModelCheckpoint(
         dirpath=str(ckpt_dir),
         filename=f"{run_name}--{{val_wer:.4f}}-{{step}}",
         monitor="val_wer",

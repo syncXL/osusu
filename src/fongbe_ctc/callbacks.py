@@ -108,6 +108,21 @@ class PlainTextLoggingCallback(pl.Callback):
         )
 
 
+class StepLastModelCheckpoint(ModelCheckpoint):
+    """``ModelCheckpoint`` that always refreshes ``last.ckpt`` on every validation run."""
+
+    def on_validation_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        super().on_validation_end(trainer, pl_module)
+        if (
+            self.save_last
+            and not self._should_skip_saving_checkpoint(trainer)
+            and not self._should_save_on_train_epoch_end(trainer)
+            and self._last_global_step_saved != trainer.global_step
+        ):
+            monitor_candidates = self._monitor_candidates(trainer)
+            self._save_last_checkpoint(trainer, monitor_candidates)
+
+
 class HFCheckpointSyncCallback(pl.Callback):
     """Rank-0 HF Hub sync callback that uploads `last.ckpt` + best checkpoints and prunes superseded locals."""
 
@@ -206,7 +221,7 @@ class HFCheckpointSyncCallback(pl.Callback):
                 repo_type="model",
                 path_in_repo=self.path_in_repo or None,
                 ignore_patterns=["*.tmp", "*-unfinished*"],
-                delete_patterns=["checkpoints/*.ckpt"],
+                delete_patterns=["checkpoints/*.ckpt"] if snapshot_ckpts else None,
             )
             elapsed = time.perf_counter() - t0
             ckpt_desc = ", ".join(snapshot_ckpts) if snapshot_ckpts else "none"
