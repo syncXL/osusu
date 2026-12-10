@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 from typing import Any
 
@@ -107,6 +108,8 @@ def _load_hf_ctc_model(
     cfg = AutoConfig.from_pretrained(model_name, local_files_only=local_files_only)
     cfg.vocab_size = len(tokenizer)
     cfg.pad_token_id = int(tokenizer.pad_token_id)
+    if hasattr(cfg, "blank_token_id"):
+        cfg.blank_token_id = int(tokenizer.pad_token_id)
     cfg.ctc_loss_reduction = "mean"
     cfg.ctc_zero_infinity = True
     if hasattr(cfg, "mask_time_prob"):
@@ -184,6 +187,8 @@ class FongbeCTCLightningModule(pl.LightningModule):
             self.model.config.ctc_loss_reduction = "mean"
             self.model.config.ctc_zero_infinity = True
             self.model.config.pad_token_id = int(tokenizer.pad_token_id)
+            if hasattr(self.model.config, "blank_token_id"):
+                self.model.config.blank_token_id = int(tokenizer.pad_token_id)
             self.model.config.vocab_size = len(tokenizer)
             if hasattr(self.model.config, "mask_time_prob"):
                 self.model.config.mask_time_prob = float(mask_time_prob)
@@ -255,11 +260,24 @@ class FongbeCTCLightningModule(pl.LightningModule):
         enc = getattr(self.model, "encoder", None)
         return getattr(enc, "layers", None) if enc is not None else None
 
+    def _supports_attention_mask(self) -> bool:
+        cfg = getattr(self.model, "config", None)
+        if getattr(cfg, "model_type", "") == "omniasr_ctc":
+            return False
+        try:
+            params = inspect.signature(self.model.forward).parameters
+        except (TypeError, ValueError):
+            return True
+        return "attention_mask" in params
+
     def forward(self, **inputs: torch.Tensor):
+        allowed = {"input_features", "input_values", "labels"}
+        if self._supports_attention_mask():
+            allowed.add("attention_mask")
         model_inputs = {
             k: v
             for k, v in inputs.items()
-            if k in {"input_features", "input_values", "attention_mask", "labels"}
+            if k in allowed
         }
         return self.model(**model_inputs)
 
@@ -318,13 +336,33 @@ class FongbeCTCLightningModule(pl.LightningModule):
         self.log("val_zindi_w_wer", metrics["zindi_w_wer"], prog_bar=True, sync_dist=False)
         self.log("val_tone_error_rate", metrics["tone_error_rate"], prog_bar=False, sync_dist=False)
 
-    def configure_optimizers(self):
-        base_params: list[torch.nn.Parameter] = []
-        head_params: list[torch.nn.Parameter] = []
+    def _ctc_head_param_ids(self) -> set[int]:
+        head_ids: set[int] = set()
         for name, param in self.model.named_parameters():
             if not param.requires_grad:
                 continue
-            if name.startswith("lm_head.") or ".lm_head." in name:
+            if set(name.split(".")) & {"lm_head", "ctc_head", "proj"}:
+                head_ids.add(id(param))
+
+        vocab_len = len(self.tokenizer)
+        final_vocab_linear: torch.nn.Linear | None = None
+        for module in self.model.modules():
+            if isinstance(module, torch.nn.Linear) and int(module.out_features) == vocab_len:
+                final_vocab_linear = module
+        if final_vocab_linear is not None:
+            for param in final_vocab_linear.parameters():
+                if param.requires_grad:
+                    head_ids.add(id(param))
+        return head_ids
+
+    def configure_optimizers(self):
+        head_ids = self._ctc_head_param_ids()
+        base_params: list[torch.nn.Parameter] = []
+        head_params: list[torch.nn.Parameter] = []
+        for _, param in self.model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if id(param) in head_ids:
                 head_params.append(param)
             else:
                 base_params.append(param)

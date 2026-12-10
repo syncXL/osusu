@@ -828,15 +828,18 @@ def test_layerdrop_zero_differential_lm_head_lr_and_safe_delete_patterns(tmp_pat
     base_group, head_group = opt.param_groups
     assert all(id(p) not in head_ids for p in base_group["params"])
     assert {id(p) for p in head_group["params"]} == head_ids
-    assert base_group["lr"] == pytest.approx(5e-5)
-    assert head_group["lr"] == pytest.approx(2.5e-4)
+    assert sched.base_lrs[0] == pytest.approx(5e-5)
+    assert sched.base_lrs[1] == pytest.approx(2.5e-4)
+    assert head_group["lr"] == pytest.approx(base_group["lr"] * 5.0)
     assert base_group["weight_decay"] == pytest.approx(1e-3)
     assert head_group["weight_decay"] == pytest.approx(1e-3)
 
-    # Verify TriStageLRScheduler preserves 5x ratio across steps
-    opt.step()
-    sched.step()
-    assert opt.param_groups[1]["lr"] == pytest.approx(opt.param_groups[0]["lr"] * 5.0)
+    # Verify TriStageLRScheduler preserves 5x ratio across warmup and hold
+    for _ in range(10):
+        opt.step()
+        sched.step()
+    assert opt.param_groups[0]["lr"] == pytest.approx(5e-5)
+    assert opt.param_groups[1]["lr"] == pytest.approx(2.5e-4)
 
     # Verify _upload_sync does not wipe remote checkpoints when local checkpoints/ is empty
     exp_dir = tmp_path / "exp_safe_del"
@@ -852,3 +855,118 @@ def test_layerdrop_zero_differential_lm_head_lr_and_safe_delete_patterns(tmp_pat
     (ckpt_dir / "last.ckpt").write_bytes(b"ckpt")
     sync_cb._upload_sync()
     assert mock_api.upload_folder.call_args.kwargs["delete_patterns"] == ["checkpoints/*.ckpt"]
+
+
+def test_omniasr_blank_token_id_strips_attention_mask_and_5x_head_lr(tmp_path):
+    vocab_dir = tmp_path / "vocab_omni"
+    vocab, processor = build_and_save_vocab(vocab_dir, texts=["un nɔ́ à ɖu nǔ"])
+    pad_id = int(processor.tokenizer.pad_token_id)
+
+    class _DummyOmniConfig:
+        model_type = "omniasr_ctc"
+        vocab_size = 10
+        pad_token_id = 0
+        blank_token_id = 0
+        ctc_loss_reduction = "sum"
+        ctc_zero_infinity = False
+        mask_time_prob = 0.0
+        mask_feature_prob = 0.0
+
+    class _DummyOmniModel(torch.nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.config = config
+            self.backbone = torch.nn.Linear(8, 16)
+            self.proj = torch.nn.Linear(16, len(vocab))
+            self.seen_kwargs = None
+
+        def forward(self, input_values, labels=None):
+            self.seen_kwargs = {"input_values": input_values, "labels": labels}
+            logits = self.proj(torch.tanh(self.backbone(input_values)))
+            return SimpleNamespace(logits=logits, loss=logits.sum() * 0.0)
+
+    # Path 1: _load_hf_ctc_model sets blank_token_id == tokenizer.pad_token_id
+    omni_cfg = _DummyOmniConfig()
+    with (
+        patch("fongbe_ctc.model.AutoConfig.from_pretrained", return_value=omni_cfg),
+        patch(
+            "fongbe_ctc.model.AutoModelForCTC.from_pretrained",
+            side_effect=lambda *a, **k: _DummyOmniModel(k["config"]),
+        ),
+    ):
+        loaded_omni = _load_hf_ctc_model(
+            "hf-audio/omniasr-ctc-300m-v2",
+            tokenizer=processor.tokenizer,
+            model_family="omniasr",
+            local_files_only=True,
+        )
+    assert loaded_omni.config.blank_token_id == pad_id
+    assert loaded_omni.config.pad_token_id == pad_id
+
+    # Path 2: pre-built model passed directly into FongbeCTCLightningModule
+    prebuilt_cfg = _DummyOmniConfig()
+    prebuilt_model = _DummyOmniModel(prebuilt_cfg)
+    lit = FongbeCTCLightningModule(
+        tokenizer=processor.tokenizer,
+        model=prebuilt_model,
+        lr=4e-5,
+        total_steps=100,
+        gradient_checkpointing=False,
+    )
+    assert lit.model.config.blank_token_id == pad_id
+
+    # forward() must omit attention_mask (no TypeError when passing batch with attention_mask)
+    batch_with_mask = {
+        "input_values": torch.randn(2, 10, 8),
+        "attention_mask": torch.ones(2, 10, dtype=torch.long),
+        "labels": torch.tensor([[1, 2], [2, 1]], dtype=torch.long),
+    }
+    out = lit(**batch_with_mask)
+    assert out.logits.shape == (2, 10, len(vocab))
+    assert prebuilt_model.seen_kwargs is not None
+    assert "attention_mask" not in prebuilt_model.seen_kwargs
+
+    # Even if forward() accepts **kwargs, model_type == "omniasr_ctc" must still strip attention_mask
+    class _OmniKwargsModel(_DummyOmniModel):
+        def forward(self, input_values, attention_mask=None, **kwargs):
+            if attention_mask is not None:
+                raise TypeError("got multiple values for keyword argument 'attention_mask'")
+            return super().forward(input_values=input_values, labels=kwargs.get("labels"))
+
+    lit_kw = FongbeCTCLightningModule(
+        tokenizer=processor.tokenizer,
+        model=_OmniKwargsModel(_DummyOmniConfig()),
+        lr=4e-5,
+        total_steps=100,
+        gradient_checkpointing=False,
+    )
+    lit_kw(**batch_with_mask)
+
+    # 5x LR head param group must match proj / ctc_head / final linear head
+    opt = lit.configure_optimizers()["optimizer"]
+    sched = lit.configure_optimizers()["lr_scheduler"]["scheduler"]
+    assert len(opt.param_groups) == 2
+    assert sched.base_lrs == pytest.approx([4e-5, 2e-4])
+    assert {id(p) for p in opt.param_groups[1]["params"]} == {id(p) for p in prebuilt_model.proj.parameters()}
+
+    class _CustomHeadModel(_DummyOmniModel):
+        def __init__(self, config):
+            torch.nn.Module.__init__(self)
+            self.config = config
+            self.backbone = torch.nn.Linear(8, 16)
+            self.classifier = torch.nn.Linear(16, len(vocab))
+
+    custom_model = _CustomHeadModel(_DummyOmniConfig())
+    lit_custom = FongbeCTCLightningModule(
+        tokenizer=processor.tokenizer,
+        model=custom_model,
+        lr=3e-5,
+        total_steps=100,
+        gradient_checkpointing=False,
+    )
+    sched_custom = lit_custom.configure_optimizers()["lr_scheduler"]["scheduler"]
+    opt_custom = sched_custom.optimizer
+    assert sched_custom.base_lrs == pytest.approx([3e-5, 1.5e-4])
+    assert {id(p) for p in opt_custom.param_groups[1]["params"]} == {
+        id(p) for p in custom_model.classifier.parameters()
+    }
