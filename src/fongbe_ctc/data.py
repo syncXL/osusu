@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -13,11 +14,95 @@ from datasets.distributed import split_dataset_by_node
 import lightning.pytorch as pl
 from torch.utils.data import DataLoader, Dataset, IterableDataset
 from transformers import (
+    AutoFeatureExtractor,
     SeamlessM4TFeatureExtractor,
     Wav2Vec2BertProcessor,
     Wav2Vec2CTCTokenizer,
-    Wav2Vec2FeatureExtractor,
 )
+from transformers.feature_extraction_sequence_utils import SequenceFeatureExtractor
+from transformers.feature_extraction_utils import BatchFeature
+
+try:
+    from transformers import OmniASRFeatureExtractor
+except ImportError:
+
+    class OmniASRFeatureExtractor(SequenceFeatureExtractor):
+        """Fallback OmniASR feature extractor producing `(batch, 1, num_samples)` + `padding_mask`."""
+
+        model_input_names = ["input_values", "padding_mask"]
+
+        def __init__(
+            self,
+            feature_size: int = 1,
+            sampling_rate: int = 16000,
+            padding_value: float = 0.0,
+            do_normalize: bool = True,
+            return_attention_mask: bool = True,
+            **kwargs: Any,
+        ):
+            super().__init__(
+                feature_size=feature_size,
+                sampling_rate=sampling_rate,
+                padding_value=padding_value,
+                **kwargs,
+            )
+            self.do_normalize = bool(do_normalize)
+            self.return_attention_mask = bool(return_attention_mask)
+
+        def __call__(
+            self,
+            raw_speech: np.ndarray | Sequence[float] | Sequence[np.ndarray] | Sequence[Sequence[float]],
+            padding: bool | str = True,
+            max_length: int | None = None,
+            truncation: bool = False,
+            sampling_rate: int | None = None,
+            return_tensors: str | None = None,
+            return_attention_mask: bool | None = None,
+            return_padding_mask: bool | None = None,
+            **kwargs: Any,
+        ) -> BatchFeature:
+            del sampling_rate, truncation, kwargs
+            is_batched = (
+                isinstance(raw_speech, (list, tuple))
+                and len(raw_speech) > 0
+                and isinstance(raw_speech[0], (np.ndarray, list, tuple, torch.Tensor))
+            ) or (isinstance(raw_speech, np.ndarray) and raw_speech.ndim == 2)
+            samples = list(raw_speech) if is_batched else [raw_speech]
+
+            normed: list[np.ndarray] = []
+            for wav in samples:
+                arr = np.asarray(wav, dtype=np.float32).reshape(-1)
+                if self.do_normalize and arr.size > 0:
+                    mean = float(arr.mean())
+                    var = float(np.var(arr))
+                    arr = (arr - mean) / float(np.sqrt(var + 1e-7))
+                if max_length is not None and arr.size > max_length:
+                    arr = arr[:max_length]
+                normed.append(arr)
+
+            lengths = [arr.shape[0] for arr in normed]
+            target_len = max(lengths) if padding else (lengths[0] if lengths else 0)
+            if max_length is not None and padding == "max_length":
+                target_len = max_length
+
+            batch_size = len(normed)
+            padded = np.full((batch_size, 1, target_len), float(self.padding_value), dtype=np.float32)
+            mask = np.zeros((batch_size, target_len), dtype=bool)
+            for idx, arr in enumerate(normed):
+                cur_len = min(arr.shape[0], target_len)
+                if cur_len > 0:
+                    padded[idx, 0, :cur_len] = arr[:cur_len]
+                    mask[idx, :cur_len] = True
+
+            data: dict[str, Any] = {"input_values": padded}
+            want_mask = (
+                return_padding_mask
+                if return_padding_mask is not None
+                else (return_attention_mask if return_attention_mask is not None else self.return_attention_mask)
+            )
+            if want_mask:
+                data["padding_mask"] = mask
+            return BatchFeature(data, tensor_type=return_tensors)
 
 from fongbe.dataprep.audio import decode_audio_sample
 from fongbe.dataprep.filter_uncertain import (
@@ -82,16 +167,18 @@ def load_ctc_processor_and_extractor(
             fe = SeamlessM4TFeatureExtractor()
         return tokenizer, fe
 
+    fe = None
     try:
-        fe = Wav2Vec2FeatureExtractor.from_pretrained(model_name, local_files_only=local_files_only)
+        fe = OmniASRFeatureExtractor.from_pretrained(model_name, local_files_only=local_files_only)
     except Exception:
-        fe = Wav2Vec2FeatureExtractor(
-            feature_size=1,
-            sampling_rate=16000,
-            padding_value=0.0,
-            do_normalize=True,
-            return_attention_mask=True,
-        )
+        try:
+            loaded_fe = AutoFeatureExtractor.from_pretrained(model_name, local_files_only=local_files_only)
+            if isinstance(loaded_fe, OmniASRFeatureExtractor):
+                fe = loaded_fe
+        except Exception:
+            fe = None
+    if fe is None:
+        fe = OmniASRFeatureExtractor()
     return tokenizer, fe
 
 
@@ -113,13 +200,22 @@ class CTCDataCollator:
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         waveforms = [np.asarray(item["waveform"], dtype=np.float32) for item in features]
-        batch = self.feature_extractor(
-            waveforms,
-            sampling_rate=self.sampling_rate,
-            padding=True,
-            return_attention_mask=True,
-            return_tensors="pt",
-        )
+        fe_kwargs: dict[str, Any] = {
+            "sampling_rate": self.sampling_rate,
+            "padding": True,
+            "return_tensors": "pt",
+        }
+        try:
+            fe_params = inspect.signature(self.feature_extractor.__call__).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in fe_params.values())
+            if has_varkw or "return_attention_mask" in fe_params:
+                fe_kwargs["return_attention_mask"] = True
+            if "return_padding_mask" in fe_params:
+                fe_kwargs["return_padding_mask"] = True
+        except (TypeError, ValueError):
+            fe_kwargs["return_attention_mask"] = True
+
+        batch = self.feature_extractor(waveforms, **fe_kwargs)
         out: dict[str, torch.Tensor] = {k: v for k, v in batch.items()}
 
         if "input_ids" in features[0]:

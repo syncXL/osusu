@@ -263,8 +263,9 @@ def test_ctc_datamodule_collator_w2v_bert_and_omniasr(tmp_path):
     dm_omni.setup()
     batch_omni = next(iter(dm_omni.train_dataloader()))
     assert "input_values" in batch_omni
-    assert batch_omni["input_values"].ndim == 2
-    assert batch_omni["input_values"].shape == (2, int(1.2 * 16000))
+    assert "padding_mask" in batch_omni
+    assert batch_omni["input_values"].shape == (2, 1, int(1.2 * 16000))
+    assert batch_omni["padding_mask"].shape == (2, int(1.2 * 16000))
     assert (batch_omni["labels"] == -100).any()
 
 
@@ -970,3 +971,117 @@ def test_omniasr_blank_token_id_strips_attention_mask_and_5x_head_lr(tmp_path):
     assert {id(p) for p in opt_custom.param_groups[1]["params"]} == {
         id(p) for p in custom_model.classifier.parameters()
     }
+
+
+def test_omniasr_1step_forward_backward_conv1d_and_2d_safeguard(tmp_path):
+    vocab_dir = tmp_path / "vocab_omni_fb"
+    vocab, processor = build_and_save_vocab(vocab_dir, texts=["Un nɔ́ à ɖu nǔ kpó mǐ."])
+    pad_id = int(processor.tokenizer.pad_token_id)
+
+    wav1 = _wav_bytes(0.8, sr=16000)
+    wav2 = _wav_bytes(1.0, sr=16000)
+    train_records = [
+        {"id": "o1", "audio": {"bytes": wav1}, "transcription": "un nɔ́", "duration": 0.8},
+        {"id": "o2", "audio": {"bytes": wav2}, "transcription": "ɖu nǔ", "duration": 1.0},
+    ]
+    val_records = [train_records[0]]
+    dm = FongbeCTCDataModule(
+        vocab_dir,
+        model_name="hf-audio/omniasr-ctc-300m-v2",
+        model_family="omniasr",
+        batch_size=2,
+        num_workers=0,
+        max_duration=45.0,
+        streaming=False,
+        global_outlier_sigma=None,
+        local_files_only=True,
+        train_records=train_records,
+        val_records=val_records,
+    )
+    dm.setup()
+    batch = next(iter(dm.train_dataloader()))
+    assert batch["input_values"].shape == (2, 1, 16000)
+    assert "padding_mask" in batch
+
+    try:
+        from transformers import OmniASRConfig, OmniASRForCTC
+
+        omni_cfg = OmniASRConfig(
+            vocab_size=len(vocab),
+            pad_token_id=pad_id,
+            blank_token_id=pad_id,
+            hidden_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            intermediate_size=64,
+        )
+        omni_model = OmniASRForCTC(omni_cfg)
+    except ImportError:
+        class _ConvSubsamplingOmniForCTC(torch.nn.Module):
+            def __init__(self, vocab_size: int, blank_id: int):
+                super().__init__()
+                self.config = SimpleNamespace(
+                    model_type="omniasr_ctc",
+                    vocab_size=vocab_size,
+                    pad_token_id=blank_id,
+                    blank_token_id=blank_id,
+                    ctc_loss_reduction="mean",
+                    ctc_zero_infinity=True,
+                )
+                # Explicit in_channels=1 Conv1d subsampling matching OmniASRForCTC (batch, 1, samples)
+                self.conv = torch.nn.Sequential(
+                    torch.nn.Conv1d(1, 16, kernel_size=10, stride=5),
+                    torch.nn.GELU(),
+                    torch.nn.Conv1d(16, 16, kernel_size=8, stride=4),
+                    torch.nn.GELU(),
+                )
+                self.ctc_head = torch.nn.Linear(16, vocab_size)
+
+            def forward(self, input_values: torch.Tensor, padding_mask: torch.Tensor | None = None, labels: torch.Tensor | None = None):
+                del padding_mask
+                feats = self.conv(input_values).transpose(1, 2)  # (B, T_out, 16)
+                logits = self.ctc_head(feats)
+                loss = None
+                if labels is not None:
+                    log_probs = torch.nn.functional.log_softmax(logits, dim=-1).transpose(0, 1)
+                    in_lens = torch.full((logits.shape[0],), logits.shape[1], dtype=torch.long, device=logits.device)
+                    target_mask = labels != -100
+                    tgt_lens = target_mask.sum(dim=-1)
+                    flat_targets = labels[target_mask]
+                    loss = torch.nn.functional.ctc_loss(
+                        log_probs,
+                        flat_targets,
+                        in_lens,
+                        tgt_lens,
+                        blank=int(self.config.blank_token_id),
+                        reduction="mean",
+                        zero_infinity=True,
+                    )
+                return SimpleNamespace(logits=logits, loss=loss)
+
+        omni_model = _ConvSubsamplingOmniForCTC(vocab_size=len(vocab), blank_id=pad_id)
+
+    lit = FongbeCTCLightningModule(
+        tokenizer=processor.tokenizer,
+        model=omni_model,
+        lr=4e-5,
+        total_steps=10,
+        gradient_checkpointing=False,
+    )
+    opt = lit.configure_optimizers()["optimizer"]
+    opt.zero_grad()
+    loss = lit.training_step(batch, 0)
+    assert torch.isfinite(loss)
+    loss.backward()
+    opt.step()
+    assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in lit.model.parameters())
+
+    # Verify 2D input_values safeguard auto-unsqueezes to (2, 1, samples) and omits attention_mask
+    out_2d = lit(
+        input_values=batch["input_values"].squeeze(1),
+        padding_mask=batch["padding_mask"],
+        attention_mask=torch.ones(2, 16000, dtype=torch.long),
+        labels=batch["labels"],
+    )
+    assert out_2d.logits.shape[0] == 2
+    assert torch.isfinite(out_2d.loss)

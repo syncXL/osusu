@@ -271,7 +271,7 @@ class FongbeCTCLightningModule(pl.LightningModule):
         return "attention_mask" in params
 
     def forward(self, **inputs: torch.Tensor):
-        allowed = {"input_features", "input_values", "labels"}
+        allowed = {"input_features", "input_values", "padding_mask", "labels"}
         if self._supports_attention_mask():
             allowed.add("attention_mask")
         model_inputs = {
@@ -279,6 +279,14 @@ class FongbeCTCLightningModule(pl.LightningModule):
             for k, v in inputs.items()
             if k in allowed
         }
+        cfg = getattr(self.model, "config", None)
+        if (
+            getattr(cfg, "model_type", "") == "omniasr_ctc"
+            and "input_values" in model_inputs
+            and isinstance(model_inputs["input_values"], torch.Tensor)
+            and model_inputs["input_values"].ndim == 2
+        ):
+            model_inputs["input_values"] = model_inputs["input_values"].unsqueeze(1)
         return self.model(**model_inputs)
 
     def training_step(self, batch: dict[str, torch.Tensor], batch_idx: int) -> torch.Tensor:
